@@ -5,6 +5,7 @@ members = [
   "crates/project-format",
   "crates/transport-tcp",
   "crates/transport-serial",
+  "src-tauri",
 ]
 resolver = "2"
 
