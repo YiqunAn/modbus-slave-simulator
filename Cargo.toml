@@ -1,6 +1,6 @@
 [workspace]
 members = [
-  # Add crate members in the task that creates each crate.
+  "crates/modbus-core",
 ]
 resolver = "2"
 
