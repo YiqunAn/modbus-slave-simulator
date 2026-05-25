@@ -4,6 +4,7 @@ members = [
   "crates/simulation-engine",
   "crates/project-format",
   "crates/transport-tcp",
+  "crates/transport-serial",
 ]
 resolver = "2"
 
