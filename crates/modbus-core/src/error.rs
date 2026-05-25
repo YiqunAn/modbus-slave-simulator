@@ -8,4 +8,8 @@ pub enum ModbusError {
     IllegalDataAddress,
     #[error("illegal data value")]
     IllegalDataValue,
+    #[error("malformed frame: {0}")]
+    MalformedFrame(String),
+    #[error("crc mismatch")]
+    CrcMismatch,
 }
