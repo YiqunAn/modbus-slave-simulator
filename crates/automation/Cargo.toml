@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+boa_engine.workspace = true
 modbus-core = { path = "../modbus-core" }
-quick-js.workspace = true
 serde.workspace = true
 thiserror.workspace = true

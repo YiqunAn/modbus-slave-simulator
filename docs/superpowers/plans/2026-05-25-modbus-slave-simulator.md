@@ -6,7 +6,7 @@
 
 **Architecture:** Use a Rust workspace for protocol, transports, simulation, automation, and project persistence. Use Tauri as the desktop shell and React/TypeScript for the Workbench UI. The protocol core remains independent from UI, transport, scripting, and persistence.
 
-**Tech Stack:** Rust 1.95+, Tauri 2, React, TypeScript, Vite, pnpm, Tokio, serde, serialport, zip, QuickJS-compatible JavaScript runtime, Vitest, Playwright.
+**Tech Stack:** Rust 1.95+, Tauri 2, React, TypeScript, Vite, pnpm, Tokio, serde, serialport, zip, isolated JavaScript runtime, Vitest, Playwright.
 
 ---
 
@@ -94,7 +94,7 @@ E:/indie_business/modbus_slave/
 
 Boundary rules:
 
-- `crates/modbus-core` has no dependency on Tauri, Tokio networking, serial ports, QuickJS, zip, or React.
+- `crates/modbus-core` has no dependency on Tauri, Tokio networking, serial ports, JavaScript runtimes, zip, or React.
 - `crates/transport-*` depend on `modbus-core` and `simulation-engine`, never on `project-format` or UI.
 - `crates/automation` exposes a narrow API and does not expose internal `simulation-engine` structs to scripts.
 - `src-tauri` is the only bridge between Rust services and frontend commands/events.
@@ -147,7 +147,7 @@ anyhow = "1"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 crc = "3"
-quick-js = "0.4"
+boa_engine = "0.21.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serialport = "4"
@@ -303,7 +303,7 @@ anyhow = "1"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 crc = "3"
-quick-js = "0.4"
+boa_engine = "0.21.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serialport = "4"
@@ -2806,7 +2806,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 modbus-core = { path = "../modbus-core" }
-quick-js.workspace = true
+boa_engine.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 ```
@@ -2862,12 +2862,14 @@ Write `crates/automation/src/js_host.rs`:
 
 ```rust
 use anyhow::Result;
-use quick_js::Context;
+use boa_engine::{Context, Source};
 
 pub fn run_expression(script: &str) -> Result<String> {
-    let context = Context::new()?;
-    let value = context.eval(script)?;
-    Ok(format!("{value:?}"))
+    let mut context = Context::default();
+    let value = context
+        .eval(Source::from_bytes(script))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(value.display().to_string())
 }
 
 #[cfg(test)]

@@ -1,10 +1,13 @@
 use anyhow::Result;
-use quick_js::Context;
+use boa_engine::{Context, Source};
 
 pub fn run_expression(script: &str) -> Result<String> {
-    let context = Context::new()?;
-    let value = context.eval(script)?;
-    Ok(format!("{value:?}"))
+    let mut context = Context::default();
+    let value = context
+        .eval(Source::from_bytes(script))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+    Ok(value.display().to_string())
 }
 
 #[cfg(test)]
