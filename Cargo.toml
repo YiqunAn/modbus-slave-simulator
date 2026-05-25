@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/modbus-core",
+  "crates/simulation-engine",
 ]
 resolver = "2"
 
