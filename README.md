@@ -31,3 +31,24 @@ After the frontend scaffold is added:
 pnpm test
 pnpm tauri dev
 ```
+
+Current local checks:
+
+```powershell
+cargo test --workspace
+pnpm test
+pnpm build
+cargo check --workspace
+```
+
+## Current Status
+
+Active implementation.
+
+First usable milestone targets:
+
+- Modbus TCP holding registers
+- RTU frame handling
+- Workbench UI shell
+- `.mbsim` project files
+- Traffic log panel
