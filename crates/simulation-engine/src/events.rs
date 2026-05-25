@@ -25,25 +25,29 @@ pub enum TrafficStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn traffic_status_equality_includes_payloads() {
-        assert_eq!(TrafficStatus::Ok, TrafficStatus::Ok);
-        assert_eq!(
-            TrafficStatus::Exception { code: 2 },
-            TrafficStatus::Exception { code: 2 }
-        );
-        assert_ne!(
-            TrafficStatus::Exception { code: 2 },
-            TrafficStatus::Exception { code: 3 }
-        );
-        assert_ne!(
-            TrafficStatus::TransportError {
-                message: "timeout".to_string()
-            },
-            TrafficStatus::TransportError {
-                message: "closed".to_string()
-            }
-        );
+    fn serializes_traffic_event_with_status_payload() {
+        let event = TrafficEvent {
+            id: Uuid::nil(),
+            at: DateTime::<Utc>::UNIX_EPOCH,
+            slave_id: Uuid::nil(),
+            unit_id: 1,
+            function_code: 3,
+            request_hex: "010300000001".to_string(),
+            response_hex: "0103021234".to_string(),
+            elapsed_ms: 2,
+            status: TrafficStatus::Exception { code: 2 },
+        };
+
+        let value = serde_json::to_value(event).unwrap();
+
+        assert_eq!(value["unit_id"], json!(1));
+        assert_eq!(value["function_code"], json!(3));
+        assert_eq!(value["request_hex"], json!("010300000001"));
+        assert_eq!(value["response_hex"], json!("0103021234"));
+        assert_eq!(value["elapsed_ms"], json!(2));
+        assert_eq!(value["status"], json!({ "Exception": { "code": 2 } }));
     }
 }

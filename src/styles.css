@@ -89,8 +89,7 @@ button:focus-visible {
 }
 
 .sidebar,
-.inspector-pane,
-.log-pane {
+.inspector-pane {
   border-color: #d6dde5;
   background: #ffffff;
 }
@@ -262,13 +261,6 @@ button:focus-visible {
   outline-offset: 2px;
 }
 
-.log-pane {
-  border-top: 1px solid #d6dde5;
-  padding: 12px;
-  color: #3c4856;
-  font-size: 13px;
-}
-
 .traffic-log {
   min-width: 0;
   min-height: 0;
@@ -386,10 +378,6 @@ button:focus-visible {
     min-height: 96px;
     border-left: 0;
     border-top: 1px solid #d6dde5;
-  }
-
-  .log-pane {
-    min-height: 160px;
   }
 
   .traffic-log {
