@@ -43,6 +43,51 @@ pub fn write_single_register(
     }
 }
 
+pub fn handle_pdu(store: &mut RegisterStore, pdu: &[u8]) -> Vec<u8> {
+    let function = pdu.first().copied().unwrap_or(0);
+    if pdu.len() < 5 {
+        return exception_response(function, ModbusError::IllegalDataValue);
+    }
+
+    match function {
+        0x03 => {
+            let start = u16::from_be_bytes([pdu[1], pdu[2]]);
+            let quantity = u16::from_be_bytes([pdu[3], pdu[4]]);
+            match read_holding_registers(store, start, quantity) {
+                Ok(values) => {
+                    let mut response = Vec::with_capacity(2 + values.len() * 2);
+                    response.push(0x03);
+                    response.push((values.len() * 2) as u8);
+                    for value in values {
+                        response.extend_from_slice(&value.to_be_bytes());
+                    }
+                    response
+                }
+                Err(error) => exception_response(0x03, error),
+            }
+        }
+        0x06 => {
+            let address = u16::from_be_bytes([pdu[1], pdu[2]]);
+            let value = u16::from_be_bytes([pdu[3], pdu[4]]);
+            match write_single_register(store, address, value) {
+                Ok(()) => pdu[..5].to_vec(),
+                Err(error) => exception_response(0x06, error),
+            }
+        }
+        function => exception_response(function, ModbusError::UnsupportedFunction(function)),
+    }
+}
+
+fn exception_response(function: u8, error: ModbusError) -> Vec<u8> {
+    let code = match error {
+        ModbusError::UnsupportedFunction(_) => 0x01,
+        ModbusError::IllegalDataAddress => 0x02,
+        ModbusError::IllegalDataValue | ModbusError::MalformedFrame(_) => 0x03,
+        ModbusError::CrcMismatch => 0x04,
+    };
+    vec![function | 0x80, code]
+}
+
 #[cfg(test)]
 mod tests {
     use super::{read_holding_registers, write_single_register};
@@ -98,5 +143,26 @@ mod tests {
             store.read_register(DataArea::HoldingRegisters, 9),
             Some(900)
         );
+    }
+}
+
+#[cfg(test)]
+mod pdu_tests {
+    use super::handle_pdu;
+    use crate::{registers::RegisterStore, types::DataArea};
+
+    #[test]
+    fn handles_read_holding_registers_pdu() {
+        let mut store = RegisterStore::new_full_range();
+        store.write_register(DataArea::HoldingRegisters, 0, 0x1234);
+        let response = handle_pdu(&mut store, &[0x03, 0x00, 0x00, 0x00, 0x01]);
+        assert_eq!(response, vec![0x03, 0x02, 0x12, 0x34]);
+    }
+
+    #[test]
+    fn maps_read_holding_registers_illegal_quantity_to_exception() {
+        let mut store = RegisterStore::new_full_range();
+        let response = handle_pdu(&mut store, &[0x03, 0x00, 0x00, 0x00, 0x7E]);
+        assert_eq!(response, vec![0x83, 0x03]);
     }
 }

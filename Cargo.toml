@@ -3,6 +3,7 @@ members = [
   "crates/modbus-core",
   "crates/simulation-engine",
   "crates/project-format",
+  "crates/transport-tcp",
 ]
 resolver = "2"
 
