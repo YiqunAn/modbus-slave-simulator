@@ -1,3 +1,5 @@
+import { RegisterGrid } from "../registers/RegisterGrid";
+import { RegisterInspector } from "../registers/RegisterInspector";
 import { Sidebar } from "./Sidebar";
 import { Toolbar } from "./Toolbar";
 
@@ -30,15 +32,15 @@ export function Workbench() {
             </button>
           </div>
           <div
-            className="register-empty-state"
+            className="register-panel"
             role="tabpanel"
             id="slave-1-panel"
             aria-labelledby="slave-1-tab"
           >
-            Register grid loads after the first slave is selected.
+            <RegisterGrid />
           </div>
         </section>
-        <aside className="inspector-pane">Inspector</aside>
+        <RegisterInspector />
       </div>
       <section className="log-pane">Traffic log</section>
     </main>

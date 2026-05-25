@@ -17,6 +17,19 @@ describe("Workbench accessibility", () => {
     expect(tablist).not.toContain('aria-label="Add slave"');
   });
 
+  it("renders the register grid in the active tab panel and inspector controls", () => {
+    const markup = renderToStaticMarkup(<Workbench />);
+
+    expect(markup).toContain('role="tabpanel"');
+    expect(markup).toContain('id="slave-1-panel"');
+    expect(markup).toContain('aria-labelledby="slave-1-tab"');
+    expect(markup).toContain("Sample value");
+    expect(markup).toContain("0x1234");
+    expect(markup).toContain("<h2>Inspector</h2>");
+    expect(markup).toContain('<option value="binary"');
+    expect(markup).toContain('<option value="one"');
+  });
+
   it("exposes the active slave in the sidebar", () => {
     const markup = renderToStaticMarkup(<Sidebar />);
 

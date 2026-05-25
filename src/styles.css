@@ -151,12 +151,46 @@ button:focus-visible {
   padding: 0;
 }
 
-.register-empty-state {
+.register-panel {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.register-grid {
+  height: 100%;
+  overflow: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.register-grid-header,
+.register-grid-row {
   display: grid;
-  place-items: center;
-  padding: 24px;
-  color: #5c6c7c;
+  grid-template-columns: 100px 120px 160px minmax(180px, 1fr);
+  min-height: 32px;
+  align-items: center;
+  border-bottom: 1px solid #e4ebf2;
+  padding: 0 12px;
+}
+
+.register-grid-header {
+  position: sticky;
+  top: 0;
+  background: #eef4f9;
+  color: #5f7081;
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  z-index: 1;
+}
+
+.register-grid-row {
+  background: #ffffff;
+  color: #24313f;
   font-size: 13px;
+}
+
+.register-grid-row:nth-child(even) {
+  background: #fbfdff;
 }
 
 .inspector-pane {
@@ -164,6 +198,38 @@ button:focus-visible {
   padding: 12px;
   color: #3c4856;
   font-size: 13px;
+}
+
+.inspector-pane h2 {
+  margin: 0 0 16px;
+  color: #17202a;
+  font-size: 16px;
+  line-height: 1.2;
+}
+
+.inspector-pane label {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 12px;
+  color: #3c4856;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.inspector-pane select {
+  width: 100%;
+  height: 32px;
+  border: 1px solid #cbd5df;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #17202a;
+  font: inherit;
+  font-weight: 400;
+}
+
+.inspector-pane select:focus-visible {
+  outline: 2px solid #2f7dcc;
+  outline-offset: 2px;
 }
 
 .log-pane {
