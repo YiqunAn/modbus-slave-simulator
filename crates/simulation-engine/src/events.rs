@@ -21,3 +21,29 @@ pub enum TrafficStatus {
     Exception { code: u8 },
     TransportError { message: String },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn traffic_status_equality_includes_payloads() {
+        assert_eq!(TrafficStatus::Ok, TrafficStatus::Ok);
+        assert_eq!(
+            TrafficStatus::Exception { code: 2 },
+            TrafficStatus::Exception { code: 2 }
+        );
+        assert_ne!(
+            TrafficStatus::Exception { code: 2 },
+            TrafficStatus::Exception { code: 3 }
+        );
+        assert_ne!(
+            TrafficStatus::TransportError {
+                message: "timeout".to_string()
+            },
+            TrafficStatus::TransportError {
+                message: "closed".to_string()
+            }
+        );
+    }
+}

@@ -269,6 +269,91 @@ button:focus-visible {
   font-size: 13px;
 }
 
+.traffic-log {
+  min-width: 0;
+  min-height: 0;
+  border-top: 1px solid #d6dde5;
+  background: #ffffff;
+  display: grid;
+  grid-template-rows: 40px minmax(0, 1fr);
+  overflow: hidden;
+  color: #24313f;
+  font-size: 13px;
+}
+
+.traffic-log-toolbar {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid #e4ebf2;
+}
+
+.traffic-log-toolbar strong {
+  flex: 0 0 auto;
+  color: #17202a;
+  font-size: 14px;
+}
+
+.traffic-log-toolbar input {
+  flex: 1 1 280px;
+  width: 100%;
+  min-width: 0;
+  max-width: 420px;
+  height: 28px;
+  border: 1px solid #cbd5df;
+  border-radius: 6px;
+  padding: 0 10px;
+  background: #ffffff;
+  color: #17202a;
+  font: inherit;
+}
+
+.traffic-log-toolbar input:focus-visible {
+  outline: 2px solid #2f7dcc;
+  outline-offset: 2px;
+}
+
+.traffic-log-table {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.traffic-log-table table {
+  width: 100%;
+  min-width: 620px;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.traffic-log-table th,
+.traffic-log-table td {
+  height: 30px;
+  border-bottom: 1px solid #eef3f7;
+  padding: 0 12px;
+  text-align: left;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.traffic-log-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #f6f9fc;
+  color: #5f7081;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.traffic-log-row td {
+  background: #ffffff;
+}
+
 @media (max-width: 760px) {
   body {
     overflow: auto;
@@ -305,5 +390,18 @@ button:focus-visible {
 
   .log-pane {
     min-height: 160px;
+  }
+
+  .traffic-log {
+    min-height: 160px;
+  }
+
+  .traffic-log-toolbar {
+    gap: 8px;
+    padding-inline: 10px;
+  }
+
+  .traffic-log-toolbar input {
+    flex-basis: 0;
   }
 }

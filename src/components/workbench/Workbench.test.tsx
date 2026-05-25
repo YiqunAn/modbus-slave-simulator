@@ -39,6 +39,27 @@ describe("Workbench accessibility", () => {
     expect(markup).toContain('<option value="one"');
   });
 
+  it("renders a filterable traffic log with sample row fields", () => {
+    const markup = renderToStaticMarkup(<Workbench />);
+
+    expect(markup).toContain('class="traffic-log"');
+    expect(markup).toContain('class="traffic-log-toolbar"');
+    expect(markup).toContain(">Traffic</strong>");
+    expect(markup).toContain(
+      'aria-label="Filter traffic by function, address, or status"',
+    );
+    expect(markup).toContain('class="traffic-log-table"');
+    expect(markup).toContain("<table");
+    expect(markup).toContain('<th scope="col">Time</th>');
+    expect(markup).toContain('class="traffic-log-row"');
+    expect(markup).toContain("<td>12:00:00.120</td>");
+    expect(markup).toContain("<td>TCP Slave</td>");
+    expect(markup).toContain("<td>1</td>");
+    expect(markup).toContain("<td>03</td>");
+    expect(markup).toContain("<td>OK</td>");
+    expect(markup).toContain("<td>2 ms</td>");
+  });
+
   it("exposes the active slave in the sidebar", () => {
     const markup = renderToStaticMarkup(<Sidebar />);
 

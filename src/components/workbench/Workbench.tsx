@@ -1,5 +1,6 @@
 import { RegisterGrid } from "../registers/RegisterGrid";
 import { RegisterInspector } from "../registers/RegisterInspector";
+import { TrafficLog } from "../logs/TrafficLog";
 import { Sidebar } from "./Sidebar";
 import { Toolbar } from "./Toolbar";
 
@@ -42,7 +43,7 @@ export function Workbench() {
         </section>
         <RegisterInspector />
       </div>
-      <section className="log-pane">Traffic log</section>
+      <TrafficLog />
     </main>
   );
 }
