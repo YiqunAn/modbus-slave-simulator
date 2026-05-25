@@ -9,20 +9,32 @@ const rows = Array.from({ length: 64 }, (_, address) => ({
 export function RegisterGrid() {
   return (
     <div className="register-grid">
-      <div className="register-grid-header">
-        <span>Address</span>
-        <span>Raw</span>
-        <span>Value</span>
-        <span>Note</span>
-      </div>
-      {rows.map((row) => (
-        <div className="register-grid-row" key={row.address}>
-          <span>{row.address}</span>
-          <span>{row.value}</span>
-          <span>{formatRegisterValue([row.value], "hex")}</span>
-          <span>{row.note}</span>
-        </div>
-      ))}
+      <table className="register-grid-table">
+        <colgroup>
+          <col className="register-grid-address" />
+          <col className="register-grid-raw" />
+          <col className="register-grid-value" />
+          <col className="register-grid-note" />
+        </colgroup>
+        <thead>
+          <tr className="register-grid-header">
+            <th scope="col">Address</th>
+            <th scope="col">Raw</th>
+            <th scope="col">Value</th>
+            <th scope="col">Note</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => (
+            <tr className="register-grid-row" key={row.address}>
+              <td>{row.address}</td>
+              <td>{row.value}</td>
+              <td>{formatRegisterValue([row.value], "hex")}</td>
+              <td>{row.note}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }

@@ -35,4 +35,7 @@ export function formatRegisterValue(
         .map((value) => (value & 0xffff).toString(16).padStart(4, "0"))
         .join(" ");
   }
+
+  const exhaustiveFormat: never = format;
+  return exhaustiveFormat;
 }

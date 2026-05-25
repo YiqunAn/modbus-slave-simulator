@@ -1,7 +1,10 @@
 export function RegisterInspector() {
   return (
-    <aside className="inspector-pane">
-      <h2>Inspector</h2>
+    <aside
+      className="inspector-pane"
+      aria-labelledby="register-inspector-heading"
+    >
+      <h2 id="register-inspector-heading">Inspector</h2>
       <label>
         Format
         <select defaultValue="hex">

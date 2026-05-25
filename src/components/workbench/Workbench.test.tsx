@@ -23,9 +23,18 @@ describe("Workbench accessibility", () => {
     expect(markup).toContain('role="tabpanel"');
     expect(markup).toContain('id="slave-1-panel"');
     expect(markup).toContain('aria-labelledby="slave-1-tab"');
+    expect(markup).toContain("<table");
+    expect(markup).toContain("<thead");
+    expect(markup).toContain("<tbody");
+    expect(markup).toContain('<th scope="col">Address</th>');
+    expect(markup).toContain("<td>0x1234</td>");
     expect(markup).toContain("Sample value");
-    expect(markup).toContain("0x1234");
-    expect(markup).toContain("<h2>Inspector</h2>");
+    expect(markup).toContain(
+      '<aside class="inspector-pane" aria-labelledby="register-inspector-heading">',
+    );
+    expect(markup).toContain(
+      '<h2 id="register-inspector-heading">Inspector</h2>',
+    );
     expect(markup).toContain('<option value="binary"');
     expect(markup).toContain('<option value="one"');
   });
@@ -48,5 +57,6 @@ describe("Workbench responsive layout", () => {
     expect(styles).toContain("overflow-y: auto");
     expect(styles).toContain("grid-template-columns: minmax(0, 1fr)");
     expect(styles).toContain("grid-template-rows: auto minmax(320px, 1fr) auto");
+    expect(styles).toContain("height: min(460px, 60vh)");
   });
 });
