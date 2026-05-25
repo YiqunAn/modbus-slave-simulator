@@ -12,27 +12,13 @@ An original Apache-2.0 cross-platform Modbus TCP/RTU slave simulator.
 
 ## Development
 
-Current scaffold checks:
+Install dependencies:
 
 ```powershell
 pnpm install
-cargo metadata --no-deps --format-version 1
 ```
 
-After Rust crates are added:
-
-```powershell
-cargo test --workspace
-```
-
-After the frontend scaffold is added:
-
-```powershell
-pnpm test
-pnpm tauri dev
-```
-
-Current local checks:
+Local checks:
 
 ```powershell
 cargo test --workspace
@@ -40,6 +26,14 @@ pnpm test
 pnpm build
 cargo check --workspace
 ```
+
+Run the desktop app:
+
+```powershell
+pnpm tauri dev
+```
+
+See `docs/development.md` for module boundaries and smoke guidance.
 
 ## Current Status
 
