@@ -76,6 +76,17 @@ pub fn handle_pdu(store: &mut RegisterStore, pdu: &[u8]) -> Vec<u8> {
                 Err(error) => exception_response(0x06, error),
             }
         }
+        Some(0x08) => pdu.to_vec(),
+        Some(0x0B) => vec![0x0B, 0x00, 0x00, 0x00, 0x00],
+        Some(0x11) => {
+            let server_id = b"Open Modbus Slave";
+            let mut response = Vec::with_capacity(server_id.len() + 3);
+            response.push(0x11);
+            response.push((server_id.len() + 1) as u8);
+            response.push(0xFF);
+            response.extend_from_slice(server_id);
+            response
+        }
         Some(function) => exception_response(function, ModbusError::UnsupportedFunction(function)),
     }
 }
@@ -180,6 +191,37 @@ mod pdu_tests {
         let mut store = RegisterStore::new_full_range();
         let response = handle_pdu(&mut store, &[0x10]);
         assert_eq!(response, vec![0x90, 0x01]);
+    }
+
+    #[test]
+    fn returns_exception_for_unknown_function() {
+        let mut store = RegisterStore::new_full_range();
+        let response = handle_pdu(&mut store, &[0x7F, 0x00, 0x00, 0x00, 0x01]);
+        assert_eq!(response, vec![0xFF, 0x01]);
+    }
+
+    #[test]
+    fn returns_report_server_id() {
+        let mut store = RegisterStore::new_full_range();
+        let response = handle_pdu(&mut store, &[0x11]);
+        assert_eq!(
+            response,
+            [&[0x11, 0x12, 0xFF], "Open Modbus Slave".as_bytes(),].concat()
+        );
+    }
+
+    #[test]
+    fn echoes_diagnostics_pdu() {
+        let mut store = RegisterStore::new_full_range();
+        let response = handle_pdu(&mut store, &[0x08, 0x00, 0x00, 0x12, 0x34]);
+        assert_eq!(response, vec![0x08, 0x00, 0x00, 0x12, 0x34]);
+    }
+
+    #[test]
+    fn returns_comm_event_counter() {
+        let mut store = RegisterStore::new_full_range();
+        let response = handle_pdu(&mut store, &[0x0B]);
+        assert_eq!(response, vec![0x0B, 0x00, 0x00, 0x00, 0x00]);
     }
 
     #[test]

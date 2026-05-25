@@ -16,6 +16,9 @@ pub enum FunctionCode {
     ReadInputRegisters = 0x04,
     WriteSingleCoil = 0x05,
     WriteSingleRegister = 0x06,
+    Diagnostics = 0x08,
+    GetCommEventCounter = 0x0B,
+    ReportServerId = 0x11,
     WriteMultipleCoils = 0x0F,
     WriteMultipleRegisters = 0x10,
     MaskWriteRegister = 0x16,
@@ -33,6 +36,9 @@ impl TryFrom<u8> for FunctionCode {
             0x04 => Ok(Self::ReadInputRegisters),
             0x05 => Ok(Self::WriteSingleCoil),
             0x06 => Ok(Self::WriteSingleRegister),
+            0x08 => Ok(Self::Diagnostics),
+            0x0B => Ok(Self::GetCommEventCounter),
+            0x11 => Ok(Self::ReportServerId),
             0x0F => Ok(Self::WriteMultipleCoils),
             0x10 => Ok(Self::WriteMultipleRegisters),
             0x16 => Ok(Self::MaskWriteRegister),
@@ -69,6 +75,22 @@ mod tests {
         assert_eq!(
             FunctionCode::try_from(0x03).unwrap(),
             FunctionCode::ReadHoldingRegisters
+        );
+    }
+
+    #[test]
+    fn parses_compatibility_function_codes() {
+        assert_eq!(
+            FunctionCode::try_from(0x08).unwrap(),
+            FunctionCode::Diagnostics
+        );
+        assert_eq!(
+            FunctionCode::try_from(0x0B).unwrap(),
+            FunctionCode::GetCommEventCounter
+        );
+        assert_eq!(
+            FunctionCode::try_from(0x11).unwrap(),
+            FunctionCode::ReportServerId
         );
     }
 
