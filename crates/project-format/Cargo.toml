@@ -9,5 +9,4 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 simulation-engine = { path = "../simulation-engine" }
-uuid.workspace = true
 zip.workspace = true
