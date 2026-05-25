@@ -1,13 +1,14 @@
 use crate::{error::ModbusError, registers::RegisterStore, types::DataArea};
 
 const REGISTER_COUNT: u32 = 65_536;
+const MAX_READ_HOLDING_REGISTERS: u16 = 125;
 
 pub fn read_holding_registers(
     store: &RegisterStore,
     start: u16,
     quantity: u16,
 ) -> Result<Vec<u16>, ModbusError> {
-    if quantity == 0 {
+    if quantity == 0 || quantity > MAX_READ_HOLDING_REGISTERS {
         return Err(ModbusError::IllegalDataValue);
     }
 
@@ -76,6 +77,15 @@ mod tests {
         let store = RegisterStore::new_full_range();
         assert_eq!(
             read_holding_registers(&store, 1, 0),
+            Err(ModbusError::IllegalDataValue)
+        );
+    }
+
+    #[test]
+    fn rejects_holding_register_quantity_above_modbus_limit() {
+        let store = RegisterStore::new_full_range();
+        assert_eq!(
+            read_holding_registers(&store, 0, 126),
             Err(ModbusError::IllegalDataValue)
         );
     }
