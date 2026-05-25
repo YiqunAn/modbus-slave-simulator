@@ -18,7 +18,10 @@ pub fn parse_simple_csv(csv: &str) -> Result<Vec<ImportedRegister>> {
 
         let parts: Vec<&str> = line.split(',').collect();
         if parts.len() < 2 {
-            anyhow::bail!("CSV row {} must include address and value: {line}", index + 2);
+            anyhow::bail!(
+                "CSV row {} must include address and value: {line}",
+                index + 2
+            );
         }
 
         rows.push(ImportedRegister {
