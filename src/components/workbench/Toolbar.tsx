@@ -1,4 +1,4 @@
-import { FolderOpen, Play, Plus, Save, Square } from "lucide-react";
+import { FileInput, FolderOpen, Play, Plus, Save, Square } from "lucide-react";
 
 export function Toolbar() {
   return (
@@ -11,6 +11,13 @@ export function Toolbar() {
       </button>
       <button type="button" title="Save project" aria-label="Save project">
         <Save size={18} strokeWidth={2} />
+      </button>
+      <button
+        type="button"
+        title="Import registers"
+        aria-label="Import registers"
+      >
+        <FileInput size={18} strokeWidth={2} />
       </button>
       <span className="toolbar-divider" aria-hidden="true" />
       <button
