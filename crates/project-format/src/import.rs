@@ -7,6 +7,7 @@ pub struct ImportedRegister {
     pub note: String,
 }
 
+/// Parses a simple comma-separated register import with a required header row.
 pub fn parse_simple_csv(csv: &str) -> Result<Vec<ImportedRegister>> {
     let mut rows = Vec::new();
 
@@ -60,6 +61,23 @@ mod tests {
         assert_eq!(rows[0].address, 1);
         assert_eq!(rows[0].value, 42);
         assert_eq!(rows[0].note, "");
+    }
+
+    #[test]
+    fn skips_blank_data_lines() {
+        let rows = parse_simple_csv("address,value,note\n\n2,99,pump\n  \n").unwrap();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].address, 2);
+        assert_eq!(rows[0].value, 99);
+        assert_eq!(rows[0].note, "pump");
+    }
+
+    #[test]
+    fn rejects_u16_overflow() {
+        let error = parse_simple_csv("address,value,note\n0,70000,too large\n").unwrap_err();
+
+        assert!(error.to_string().contains("invalid value"));
     }
 
     #[test]

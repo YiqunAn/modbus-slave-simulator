@@ -1,10 +1,18 @@
 import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { ImportDialog } from "../import/ImportDialog";
 import { Sidebar } from "./Sidebar";
 import { Workbench } from "./Workbench";
 
 describe("Workbench accessibility", () => {
+  it("names the import dialog from its visible heading", () => {
+    const markup = renderToStaticMarkup(<ImportDialog />);
+
+    expect(markup).toContain('aria-labelledby="import-dialog-title"');
+    expect(markup).toContain('<h2 id="import-dialog-title">Import registers</h2>');
+  });
+
   it("keeps the add command outside the tablist and marks the active tab", () => {
     const markup = renderToStaticMarkup(<Workbench />);
     const tablist = markup.match(

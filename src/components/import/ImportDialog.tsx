@@ -1,7 +1,7 @@
 export function ImportDialog() {
   return (
-    <dialog className="import-dialog">
-      <h2>Import registers</h2>
+    <dialog className="import-dialog" aria-labelledby="import-dialog-title">
+      <h2 id="import-dialog-title">Import registers</h2>
       <p>
         Select CSV or JSON, then map columns to address, value, format, access,
         and notes.
