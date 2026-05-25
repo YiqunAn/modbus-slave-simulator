@@ -1,0 +1,28 @@
+import { Sidebar } from "./Sidebar";
+import { Toolbar } from "./Toolbar";
+
+export function Workbench() {
+  return (
+    <main className="app-shell">
+      <Toolbar />
+      <div className="workbench">
+        <Sidebar />
+        <section className="main-pane" aria-label="Register workspace">
+          <div className="tab-strip" role="tablist" aria-label="Open slaves">
+            <button type="button" className="tab active" role="tab">
+              Slave 1
+            </button>
+            <button type="button" className="tab tab-add" aria-label="Add slave">
+              +
+            </button>
+          </div>
+          <div className="register-empty-state">
+            Register grid loads after the first slave is selected.
+          </div>
+        </section>
+        <aside className="inspector-pane">Inspector</aside>
+      </div>
+      <section className="log-pane">Traffic log</section>
+    </main>
+  );
+}
