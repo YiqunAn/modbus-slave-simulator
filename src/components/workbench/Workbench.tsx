@@ -8,15 +8,33 @@ export function Workbench() {
       <div className="workbench">
         <Sidebar />
         <section className="main-pane" aria-label="Register workspace">
-          <div className="tab-strip" role="tablist" aria-label="Open slaves">
-            <button type="button" className="tab active" role="tab">
-              Slave 1
-            </button>
-            <button type="button" className="tab tab-add" aria-label="Add slave">
+          <div className="tab-bar">
+            <div className="tab-strip" role="tablist" aria-label="Open slaves">
+              <button
+                type="button"
+                className="tab active"
+                role="tab"
+                id="slave-1-tab"
+                aria-selected="true"
+                aria-controls="slave-1-panel"
+              >
+                Slave 1
+              </button>
+            </div>
+            <button
+              type="button"
+              className="tab tab-add"
+              aria-label="Add slave"
+            >
               +
             </button>
           </div>
-          <div className="register-empty-state">
+          <div
+            className="register-empty-state"
+            role="tabpanel"
+            id="slave-1-panel"
+            aria-labelledby="slave-1-tab"
+          >
             Register grid loads after the first slave is selected.
           </div>
         </section>
