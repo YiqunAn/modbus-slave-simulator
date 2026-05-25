@@ -44,13 +44,12 @@ pub fn write_single_register(
 }
 
 pub fn handle_pdu(store: &mut RegisterStore, pdu: &[u8]) -> Vec<u8> {
-    let function = pdu.first().copied().unwrap_or(0);
-    if pdu.len() < 5 {
-        return exception_response(function, ModbusError::IllegalDataValue);
-    }
-
-    match function {
-        0x03 => {
+    match pdu.first().copied() {
+        None => malformed_response(0),
+        Some(0x03) => {
+            if pdu.len() != 5 {
+                return malformed_response(0x03);
+            }
             let start = u16::from_be_bytes([pdu[1], pdu[2]]);
             let quantity = u16::from_be_bytes([pdu[3], pdu[4]]);
             match read_holding_registers(store, start, quantity) {
@@ -66,7 +65,10 @@ pub fn handle_pdu(store: &mut RegisterStore, pdu: &[u8]) -> Vec<u8> {
                 Err(error) => exception_response(0x03, error),
             }
         }
-        0x06 => {
+        Some(0x06) => {
+            if pdu.len() != 5 {
+                return malformed_response(0x06);
+            }
             let address = u16::from_be_bytes([pdu[1], pdu[2]]);
             let value = u16::from_be_bytes([pdu[3], pdu[4]]);
             match write_single_register(store, address, value) {
@@ -74,16 +76,23 @@ pub fn handle_pdu(store: &mut RegisterStore, pdu: &[u8]) -> Vec<u8> {
                 Err(error) => exception_response(0x06, error),
             }
         }
-        function => exception_response(function, ModbusError::UnsupportedFunction(function)),
+        Some(function) => exception_response(function, ModbusError::UnsupportedFunction(function)),
     }
+}
+
+fn malformed_response(function: u8) -> Vec<u8> {
+    exception_response(
+        function,
+        ModbusError::MalformedFrame("malformed PDU".into()),
+    )
 }
 
 fn exception_response(function: u8, error: ModbusError) -> Vec<u8> {
     let code = match error {
         ModbusError::UnsupportedFunction(_) => 0x01,
         ModbusError::IllegalDataAddress => 0x02,
-        ModbusError::IllegalDataValue | ModbusError::MalformedFrame(_) => 0x03,
-        ModbusError::CrcMismatch => 0x04,
+        ModbusError::IllegalDataValue => 0x03,
+        ModbusError::MalformedFrame(_) | ModbusError::CrcMismatch => 0x04,
     };
     vec![function | 0x80, code]
 }
@@ -164,5 +173,33 @@ mod pdu_tests {
         let mut store = RegisterStore::new_full_range();
         let response = handle_pdu(&mut store, &[0x03, 0x00, 0x00, 0x00, 0x7E]);
         assert_eq!(response, vec![0x83, 0x03]);
+    }
+
+    #[test]
+    fn maps_unsupported_short_function_to_illegal_function() {
+        let mut store = RegisterStore::new_full_range();
+        let response = handle_pdu(&mut store, &[0x10]);
+        assert_eq!(response, vec![0x90, 0x01]);
+    }
+
+    #[test]
+    fn maps_overlong_read_holding_registers_to_server_failure() {
+        let mut store = RegisterStore::new_full_range();
+        let response = handle_pdu(&mut store, &[0x03, 0x00, 0x00, 0x00, 0x01, 0x00]);
+        assert_eq!(response, vec![0x83, 0x04]);
+    }
+
+    #[test]
+    fn maps_overlong_write_single_register_to_server_failure() {
+        let mut store = RegisterStore::new_full_range();
+        let response = handle_pdu(&mut store, &[0x06, 0x00, 0x00, 0x12, 0x34, 0x00]);
+        assert_eq!(response, vec![0x86, 0x04]);
+    }
+
+    #[test]
+    fn maps_empty_pdu_to_server_failure() {
+        let mut store = RegisterStore::new_full_range();
+        let response = handle_pdu(&mut store, &[]);
+        assert_eq!(response, vec![0x80, 0x04]);
     }
 }
