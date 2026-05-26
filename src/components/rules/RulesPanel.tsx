@@ -1,7 +1,10 @@
-import { Pencil, Plus, Trash2 } from "lucide-react";
+import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
+import { Download, Pencil, Plus, Trash2, Upload } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   deleteRule,
+  exportRules,
+  importRules,
   listRules,
   setRuleEnabled,
   upsertRule,
@@ -30,6 +33,7 @@ export function RulesPanel({
   const [draft, setDraft] = useState<SimulationRule>();
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isTransferring, setIsTransferring] = useState(false);
   const canUseRules = Boolean(selectedSlave && isDesktopApiAvailable);
   const selectedSlaveId = selectedSlave?.id;
   const selectedSlaveIdRef = useRef<string | undefined>(selectedSlaveId);
@@ -70,6 +74,7 @@ export function RulesPanel({
   useEffect(() => {
     setDraft(undefined);
     setIsSaving(false);
+    setIsTransferring(false);
   }, [selectedSlaveId]);
 
   useEffect(() => {
@@ -78,6 +83,119 @@ export function RulesPanel({
 
   const createNewRule = () => {
     setDraft(createRuleDraft("value"));
+  };
+
+  const exportRuleSet = async () => {
+    if (!selectedSlave) {
+      return;
+    }
+    const mutationSlaveId = selectedSlave.id;
+
+    setIsTransferring(true);
+    try {
+      const path = await saveFileDialog({
+        title: labels.exportTitle,
+        defaultPath: `${selectedSlave.name || "modbus"}-rules.json`,
+        filters: [{ name: labels.rulesFilterName, extensions: ["json"] }],
+      });
+      if (!path) {
+        if (
+          ruleMutationBelongsToSelectedSlave(
+            mutationSlaveId,
+            selectedSlaveIdRef.current,
+          )
+        ) {
+          onStatus(labels.exportCanceled);
+        }
+        return;
+      }
+      const result = await exportRules(mutationSlaveId, path);
+      if (
+        !ruleMutationBelongsToSelectedSlave(
+          mutationSlaveId,
+          selectedSlaveIdRef.current,
+        )
+      ) {
+        return;
+      }
+      onStatus(labels.exportedStatus(result.slaveCount, result.path));
+    } catch (error) {
+      if (
+        ruleMutationBelongsToSelectedSlave(
+          mutationSlaveId,
+          selectedSlaveIdRef.current,
+        )
+      ) {
+        onStatus(labels.exportFailed(String(error)));
+      }
+    } finally {
+      if (
+        ruleMutationBelongsToSelectedSlave(
+          mutationSlaveId,
+          selectedSlaveIdRef.current,
+        )
+      ) {
+        setIsTransferring(false);
+      }
+    }
+  };
+
+  const importRuleSet = async () => {
+    if (!selectedSlave) {
+      return;
+    }
+    const mutationSlaveId = selectedSlave.id;
+
+    setIsTransferring(true);
+    try {
+      const path = await openFileDialog({
+        title: labels.importTitle,
+        multiple: false,
+        filters: [{ name: labels.rulesFilterName, extensions: ["json"] }],
+      });
+      if (typeof path !== "string") {
+        if (
+          ruleMutationBelongsToSelectedSlave(
+            mutationSlaveId,
+            selectedSlaveIdRef.current,
+          )
+        ) {
+          onStatus(labels.importCanceled);
+        }
+        return;
+      }
+      const imported = await importRules(mutationSlaveId, path);
+      if (
+        !ruleMutationBelongsToSelectedSlave(
+          mutationSlaveId,
+          selectedSlaveIdRef.current,
+        )
+      ) {
+        return;
+      }
+      setRules((current) => mergeRuleSummaries(current, imported));
+      setDraft(undefined);
+      onStatus(labels.importedStatus(imported.length, path));
+      void refreshRules(mutationSlaveId);
+    } catch (error) {
+      if (
+        ruleMutationBelongsToSelectedSlave(
+          mutationSlaveId,
+          selectedSlaveIdRef.current,
+        )
+      ) {
+        onStatus(labels.importFailed(String(error)));
+      }
+    } finally {
+      if (
+        ruleMutationBelongsToSelectedSlave(
+          mutationSlaveId,
+          selectedSlaveIdRef.current,
+        )
+      ) {
+        setIsTransferring(false);
+      }
+    }
   };
 
   const editRule = (summary: RuleSummary) => {
@@ -225,7 +343,27 @@ export function RulesPanel({
       <div className="rules-toolbar">
         <strong>{labels.title}</strong>
         <span>{isLoading ? labels.loading : ruleCountLabel}</span>
-        <button type="button" disabled={!canUseRules} onClick={createNewRule}>
+        <button
+          type="button"
+          disabled={!canUseRules || isTransferring}
+          onClick={() => void importRuleSet()}
+        >
+          <Upload size={15} strokeWidth={2} />
+          {labels.importRules}
+        </button>
+        <button
+          type="button"
+          disabled={!canUseRules || isTransferring || rules.length === 0}
+          onClick={() => void exportRuleSet()}
+        >
+          <Download size={15} strokeWidth={2} />
+          {labels.exportRules}
+        </button>
+        <button
+          type="button"
+          disabled={!canUseRules || isTransferring}
+          onClick={createNewRule}
+        >
           <Plus size={15} strokeWidth={2} />
           {labels.newRule}
         </button>
@@ -340,6 +478,17 @@ export function ruleMutationBelongsToSelectedSlave(
 
 export function rulePayloadFromDraft(draft: SimulationRule): SimulationRule {
   return { ...draft, name: draft.name.trim() };
+}
+
+export function mergeRuleSummaries(
+  current: RuleSummary[],
+  incoming: RuleSummary[],
+): RuleSummary[] {
+  const byId = new Map(current.map((rule) => [rule.id, rule] as const));
+  for (const rule of incoming) {
+    byId.set(rule.id, rule);
+  }
+  return Array.from(byId.values());
 }
 
 function formatRuleSummary(rule: RuleSummary, labels: Messages["rules"]) {

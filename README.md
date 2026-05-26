@@ -29,6 +29,13 @@ save the project so the setup can be reopened later.
 - TCP slave binding on the configured local address and port, with unit ID
   filtering.
 - Browse and edit all four standard Modbus data areas.
+- Define configurable data rules for fixed values, random values, increments,
+  toggles, range copy, scale/offset, and formulas.
+- Link ranges across data areas, such as mirroring holding registers into input
+  registers.
+- Simulate response delays, no-response timeouts, forced Modbus exceptions, TCP
+  disconnects, and RTU bad CRC responses.
+- Import and export rule sets as JSON files.
 - Capture recent RTU and TCP traffic with function code, status, request,
   response, and elapsed time.
 - Auto-save traffic events to local daily JSONL log files for high-frequency
@@ -37,7 +44,7 @@ save the project so the setup can be reopened later.
   from all four data areas.
 - English and Chinese UI labels, plus this bilingual README.
 - Modular Rust crates for protocol core, runtime, project format, TCP transport,
-  serial transport, automation experiments, and the Tauri shell.
+  serial transport, formula evaluation, and the Tauri shell.
 
 ### Supported Transports
 
@@ -78,6 +85,21 @@ Protocol writes follow Modbus semantics: coils and holding registers are
 writable by Modbus requests, while discrete inputs and input registers are
 read-only to masters. The UI can preset all four areas for simulation.
 
+### Rules And Fault Simulation
+
+Rules are generic simulation behavior; the app does not bundle a fixed
+device-specific workflow. A rule can run on slave start, on an interval, when a
+matching request is read or written, or on every request.
+
+Supported data actions include fixed values, random integers, increment,
+decrement, toggle, copy, scale/offset, and lightweight formulas. Formulas are
+not JavaScript; they use a small allowlisted expression model with variables
+such as `source`, `target`, `index`, `timeMs`, and `writeValue`.
+
+Fault rules can delay a response, skip a response, force a Modbus exception,
+disconnect TCP, or corrupt an RTU CRC. Matchers can target unit ID, function
+code, data area, and address range.
+
 ### Project Files
 
 Projects are saved as `.mbsim` files. The current package format is a zip
@@ -89,6 +111,9 @@ container with:
 
 The current schema version is `1`. Opening a project replaces the current
 runtime slave list and stops running slaves before loading.
+
+Rules are saved with each slave in the project. Rule sets can also be exported
+and imported as standalone JSON files from the Rules workspace.
 
 ### Development
 
@@ -143,12 +168,13 @@ pnpm tauri build --bundles nsis
 - `crates/modbus-core`: Modbus frames, CRC, data areas, register store, and
   function handling.
 - `crates/simulation-engine`: slave configuration, runtime state, initial
-  values, and simulation events.
+  values, rule definitions, rule evaluation, and simulation events.
 - `crates/project-format`: `.mbsim` project schema and package read/write
   support.
 - `crates/transport-tcp`: Modbus TCP slave transport.
 - `crates/transport-serial`: Modbus RTU serial transport.
-- `crates/automation`: early automation/rules experiments.
+- `crates/automation`: lightweight formula evaluation and future automation
+  primitives.
 - `src`: React workbench UI.
 - `src-tauri`: Tauri desktop shell and commands.
 
@@ -162,7 +188,9 @@ pnpm tauri build --bundles nsis
 - TCP framing is still simple and assumes each socket read contains one complete
   MBAP frame.
 - The UI focuses on the core workbench and does not yet expose every advanced
-  formatting, import/export, scripting, or automation workflow.
+  formatting, scripting, or automation workflow.
+- Rule formulas are intentionally limited and sandboxed; full user scripting is
+  not part of this preview.
 - Serial behavior depends on the host operating system, drivers, permissions,
   and available hardware.
 - Long-running validation across Windows, macOS, and Linux is still in
@@ -177,9 +205,10 @@ especially helpful when reporting communication problems.
 ### Roadmap
 
 - Improve TCP stream framing for fragmented and coalesced MBAP frames.
-- Add richer import/export and project validation.
+- Add richer project validation and compatibility diagnostics.
 - Expand register display formats and bulk editing.
-- Grow rule/script based simulation behavior.
+- Add optional advanced scripting once the UI-configured rule workflow is
+  stable.
 - Add release automation, CI, and contributor documentation before a stable
   release.
 
@@ -206,11 +235,15 @@ Modbus 从站模拟器。它面向需要本地、可检查从站端点的工程�
   过滤。
 - TCP 从站按配置的本地地址和端口监听，并按 Unit ID 过滤。
 - 查看和编辑四个标准 Modbus 数据区。
+- 配置通用数据规则，例如固定值、随机值、递增、翻转、范围复制、倍率/偏移和公式。
+- 在不同数据区之间做范围映射，例如把保持寄存器镜像到输入寄存器。
+- 模拟响应延迟、无响应超时、强制 Modbus 异常、TCP 断开和 RTU 坏 CRC 响应。
+- 将规则集作为 JSON 文件导入和导出。
 - 捕获近期 RTU 和 TCP 通讯，包含功能码、状态、请求、响应和耗时。
 - 将通讯事件自动追加保存到本地按天分割的 JSONL 日志文件，便于高频轮询时追溯完整记录。
 - 保存和打开 `.mbsim` 项目文件，并保存四个数据区中的非默认值。
 - 程序界面支持英文和中文，本 README 也提供中英双语说明。
-- Rust 代码按协议核心、运行时、项目格式、TCP 传输、串口传输、自动化实验
+- Rust 代码按协议核心、运行时、项目格式、TCP 传输、串口传输、公式求值
   和 Tauri 外壳拆分，方便后续开源维护。
 
 ### 支持的传输方式
@@ -250,6 +283,18 @@ Modbus 从站模拟器。它面向需要本地、可检查从站端点的工程�
 协议写入遵循 Modbus 语义：主站请求可以写线圈和保持寄存器；离散输入和输入
 寄存器对主站是只读的。界面中可以为四个数据区预设值，方便模拟设备状态。
 
+### 规则和故障模拟
+
+规则是通用仿真行为，项目不会内置某个具体设备的固定流程。规则可以在从站启动时、
+按时间间隔、匹配读请求、匹配写请求或每个请求到达时触发。
+
+数据规则支持固定值、随机整数、递增、递减、翻转、复制、倍率/偏移和轻量公式。
+公式不是 JavaScript，而是一个受限表达式模型，可使用 `source`、`target`、
+`index`、`timeMs`、`writeValue` 等变量。
+
+故障规则可以模拟响应延迟、跳过响应、强制 Modbus 异常、TCP 断开和 RTU CRC
+错误。匹配条件可以限定 Unit ID、功能码、数据区和地址范围。
+
 ### 项目文件
 
 项目保存为 `.mbsim` 文件。当前 `.mbsim` 是 zip 容器，包含：
@@ -260,6 +305,9 @@ Modbus 从站模拟器。它面向需要本地、可检查从站端点的工程�
 
 当前 schema 版本为 `1`。打开项目时，应用会先停止当前正在运行的从站，然后
 用项目中的从站列表替换当前运行时配置。
+
+规则会随每个从站保存到项目文件中，也可以在规则工作区单独导入/导出 JSON
+规则集。
 
 ### 开发、构建和打包
 
@@ -311,26 +359,26 @@ pnpm tauri build --bundles nsis
 ### 仓库结构
 
 - `crates/modbus-core`：Modbus 帧、CRC、数据区、寄存器存储和功能码处理。
-- `crates/simulation-engine`：从站配置、运行时状态、初始值和仿真事件。
+- `crates/simulation-engine`：从站配置、运行时状态、初始值、规则定义、规则执行和仿真事件。
 - `crates/project-format`：`.mbsim` 项目 schema 和包读写。
 - `crates/transport-tcp`：Modbus TCP 从站传输。
 - `crates/transport-serial`：Modbus RTU 串口传输。
-- `crates/automation`：早期自动化/规则实验。
+- `crates/automation`：轻量公式求值和后续自动化能力基础。
 - `src`：React 工作台界面。
 - `src-tauri`：Tauri 桌面外壳和命令。
 
 ### 已知限制
 
 - TCP 分帧仍较简单，目前假设每次 socket 读取都得到一个完整 MBAP 帧。
-- UI 当前聚焦核心工作台流程，尚未暴露所有高级格式化、导入导出、脚本或自动化
-  工作流。
+- UI 当前聚焦核心工作台流程，尚未暴露所有高级格式化、脚本或自动化工作流。
+- 规则公式是受限且隔离的轻量表达式；完整用户脚本不属于当前预览版范围。
 - 串口行为依赖宿主系统、驱动、权限和可用硬件。
 - Windows、macOS、Linux 上的长时间运行验证仍在推进中。
 
 ### 路线图
 
 - 改进 TCP 流式分帧，支持拆包和粘包场景。
-- 增强导入/导出和项目校验能力。
+- 增强项目校验和兼容性诊断能力。
 - 扩展寄存器显示格式和批量编辑能力。
-- 围绕模拟行为完善规则和脚本。
+- 在 UI 配置规则流程稳定后，再加入可选高级脚本能力。
 - 在稳定版前补齐发布自动化、CI 和贡献者文档。

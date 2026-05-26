@@ -296,6 +296,37 @@ fn validate_imported_rules(rules: &[SimulationRule]) -> Result<(), String> {
     Ok(())
 }
 
+fn export_rules_from_runtime(
+    runtime: &SimulationRuntime,
+    id: Uuid,
+    path: impl AsRef<Path>,
+) -> Result<ProjectIoResult, String> {
+    let slave = runtime
+        .get_slave(id)
+        .ok_or_else(|| format!("slave {id} not found"))?;
+    let path = path.as_ref().to_path_buf();
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let json =
+        serde_json::to_string_pretty(&slave.config.rules).map_err(|error| error.to_string())?;
+    fs::write(&path, json).map_err(|error| error.to_string())?;
+
+    Ok(ProjectIoResult {
+        path: path.display().to_string(),
+        name: slave.config.name.clone(),
+        slave_count: slave.config.rules.len(),
+    })
+}
+
+fn import_rules_from_path(path: impl AsRef<Path>) -> Result<Vec<SimulationRule>, String> {
+    let json = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    serde_json::from_str(&json).map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 fn apply_interval_rules_for_slave(runtime: &SimulationRuntime, id: Uuid) -> Result<(), String> {
     let slave = runtime
@@ -1081,31 +1112,11 @@ pub fn export_rules(
     path: String,
 ) -> Result<ProjectIoResult, String> {
     let slave_id = parse_slave_id(&id)?;
-    let (rules, slave_name) = {
-        let runtime = state
-            .runtime
-            .lock()
-            .map_err(|_| "runtime lock poisoned".to_string())?;
-        let slave = runtime
-            .get_slave(slave_id)
-            .ok_or_else(|| format!("slave {id} not found"))?;
-        (slave.config.rules.clone(), slave.config.name.clone())
-    };
-    let path = PathBuf::from(path);
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let json = serde_json::to_string_pretty(&rules).map_err(|error| error.to_string())?;
-    fs::write(&path, json).map_err(|error| error.to_string())?;
-
-    Ok(ProjectIoResult {
-        path: path.display().to_string(),
-        name: slave_name,
-        slave_count: rules.len(),
-    })
+    let runtime = state
+        .runtime
+        .lock()
+        .map_err(|_| "runtime lock poisoned".to_string())?;
+    export_rules_from_runtime(&runtime, slave_id, path)
 }
 
 #[tauri::command]
@@ -1115,9 +1126,7 @@ pub fn import_rules(
     path: String,
 ) -> Result<Vec<SimulationRuleSummary>, String> {
     let slave_id = parse_slave_id(&id)?;
-    let json = fs::read_to_string(&path).map_err(|error| error.to_string())?;
-    let rules: Vec<SimulationRule> =
-        serde_json::from_str(&json).map_err(|error| error.to_string())?;
+    let rules = import_rules_from_path(path)?;
     let mut runtime = state
         .runtime
         .lock()
@@ -1555,10 +1564,10 @@ mod tests {
     use super::{
         RegisterValueSummary, add_rtu_slave_to_runtime, add_tcp_slave_to_runtime,
         apply_interval_rules_for_slave, apply_read_data_rules, apply_slave_start_rules_to_store,
-        apply_write_data_rules, import_rules_into_runtime, initial_values_from_store,
-        insert_running_slave_or_stop, load_runtime_project, read_area_values,
-        read_holding_register_values, save_runtime_project, start_slave_inner, summarize_rule,
-        summarize_slaves, upsert_rule_in_runtime,
+        apply_write_data_rules, export_rules_from_runtime, import_rules_from_path,
+        import_rules_into_runtime, initial_values_from_store, insert_running_slave_or_stop,
+        load_runtime_project, read_area_values, read_holding_register_values, save_runtime_project,
+        start_slave_inner, summarize_rule, summarize_slaves, upsert_rule_in_runtime,
     };
     use crate::state::AppState;
     use modbus_core::types::DataArea;
@@ -1672,6 +1681,10 @@ mod tests {
 
     fn temp_project_path(stem: &str) -> PathBuf {
         std::env::temp_dir().join(format!("modbus-{stem}-{}.mbsim", Uuid::new_v4()))
+    }
+
+    fn temp_rules_path(stem: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("modbus-{stem}-{}.json", Uuid::new_v4()))
     }
 
     #[test]
@@ -2052,6 +2065,49 @@ mod tests {
             ),
             "Transport: no response by rule Drop read"
         );
+    }
+
+    #[test]
+    fn exported_rules_json_imports_into_another_slave() {
+        let export_path = temp_rules_path("rules-roundtrip");
+        let mut runtime = SimulationRuntime::new();
+        let source_id = runtime.add_slave(simulation_engine::model::SlaveConfig::tcp(
+            "Source", 1, 1502,
+        ));
+        let target_id = runtime.add_slave(simulation_engine::model::SlaveConfig::tcp(
+            "Target", 1, 1503,
+        ));
+        let rule = sample_increment_rule();
+        upsert_rule_in_runtime(&mut runtime, source_id, rule.clone()).unwrap();
+        export_rules_from_runtime(&runtime, source_id, &export_path).unwrap();
+        let imported_rules = import_rules_from_path(&export_path).unwrap();
+
+        let summaries = import_rules_into_runtime(&mut runtime, target_id, imported_rules).unwrap();
+
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(runtime.slaves()[1].config.rules, vec![rule]);
+        let _ = fs::remove_file(export_path);
+    }
+
+    #[test]
+    fn invalid_rules_json_reports_validation_errors() {
+        let path = temp_rules_path("invalid-rules");
+        let invalid = SimulationRule {
+            name: "Bad import rule".into(),
+            action: RuleAction::Increment { step: -2 },
+            ..sample_increment_rule()
+        };
+        fs::write(&path, serde_json::to_string_pretty(&vec![invalid]).unwrap()).unwrap();
+        let mut runtime = SimulationRuntime::new();
+        let id = runtime.add_slave(simulation_engine::model::SlaveConfig::tcp("TCP", 1, 1502));
+        let rules = import_rules_from_path(&path).unwrap();
+
+        let err = import_rules_into_runtime(&mut runtime, id, rules).unwrap_err();
+
+        assert!(err.contains("Bad import rule"));
+        assert!(err.contains("increment and decrement steps must be non-negative"));
+        assert!(runtime.slaves()[0].config.rules.is_empty());
+        let _ = fs::remove_file(path);
     }
 
     #[test]

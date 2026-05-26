@@ -5,6 +5,8 @@ import { messages } from "../../i18n";
 import { RuleEditor } from "./RuleEditor";
 import {
   editableRuleFromSummary,
+  mergeRuleSummaries,
+  RulesPanel,
   ruleLoadBelongsToSelectedSlave,
   ruleMutationBelongsToSelectedSlave,
   rulePayloadFromDraft,
@@ -93,6 +95,16 @@ describe("RulesPanel edit helpers", () => {
     expect(ruleMutationBelongsToSelectedSlave("slave-a", "slave-b")).toBe(false);
     expect(ruleMutationBelongsToSelectedSlave("slave-a", undefined)).toBe(false);
   });
+
+  it("merges imported rule summaries without dropping existing rules", () => {
+    const existing = ruleSummaryFor(formulaRule, "HR[10..11]", "IR[20..21]");
+    const incoming = ruleSummaryFor({ ...faultRule, name: "Imported fault" }, null, null);
+
+    expect(mergeRuleSummaries([existing], [incoming])).toEqual([existing, incoming]);
+    expect(
+      mergeRuleSummaries([existing], [{ ...existing, name: "Updated formula" }]),
+    ).toEqual([{ ...existing, name: "Updated formula" }]);
+  });
 });
 
 describe("RuleEditor", () => {
@@ -131,6 +143,31 @@ describe("RuleEditor", () => {
     expect(markup).toContain(">On request</option>");
     expect(markup).toContain('<option value="onRead">When read</option>');
     expect(markup).toContain('<option value="onWrite">When written</option>');
+  });
+});
+
+describe("RulesPanel", () => {
+  it("exposes JSON import and export commands in the toolbar", () => {
+    const markup = renderToStaticMarkup(
+      <RulesPanel
+        dataAreaLabels={messages.en.dataAreas}
+        isDesktopApiAvailable
+        labels={messages.en.rules}
+        selectedSlave={{
+          id: "slave-1",
+          name: "TCP Slave",
+          unitId: 1,
+          transport: "tcp",
+          endpoint: "127.0.0.1:1502",
+          status: "Stopped",
+        }}
+        onStatus={() => undefined}
+      />,
+    );
+
+    expect(markup).toContain(">Import</button>");
+    expect(markup).toContain(">Export</button>");
+    expect(markup).toContain(">New rule</button>");
   });
 });
 

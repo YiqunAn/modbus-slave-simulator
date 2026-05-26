@@ -3,8 +3,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createRtuSlave,
   createTcpSlave,
+  deleteRule,
+  exportRules,
   getTrafficLogInfo,
   getSlaveCount,
+  importRules,
   listTrafficEvents,
   listRules,
   listSerialPorts,
@@ -18,7 +21,6 @@ import {
   setRuleEnabled,
   testRtuPort,
   upsertRule,
-  deleteRule,
   writeDataValue,
 } from "./client";
 
@@ -276,7 +278,13 @@ describe("api client", () => {
       .mockResolvedValueOnce([summary])
       .mockResolvedValueOnce(summary)
       .mockResolvedValueOnce(undefined)
-      .mockResolvedValueOnce({ ...summary, enabled: false });
+      .mockResolvedValueOnce({ ...summary, enabled: false })
+      .mockResolvedValueOnce({
+        path: "E:\\bench\\rules.json",
+        name: "RTU Slave",
+        slaveCount: 1,
+      })
+      .mockResolvedValueOnce([summary]);
 
     await expect(listRules("slave-1")).resolves.toEqual([summary]);
     await expect(upsertRule("slave-1", rule)).resolves.toEqual(summary);
@@ -285,6 +293,14 @@ describe("api client", () => {
       ...summary,
       enabled: false,
     });
+    await expect(exportRules("slave-1", "E:\\bench\\rules.json")).resolves.toEqual({
+      path: "E:\\bench\\rules.json",
+      name: "RTU Slave",
+      slaveCount: 1,
+    });
+    await expect(importRules("slave-1", "E:\\bench\\rules.json")).resolves.toEqual([
+      summary,
+    ]);
 
     expect(invokeMock).toHaveBeenNthCalledWith(1, "list_rules", {
       id: "slave-1",
@@ -301,6 +317,14 @@ describe("api client", () => {
       id: "slave-1",
       ruleId: "rule-1",
       enabled: false,
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(5, "export_rules", {
+      id: "slave-1",
+      path: "E:\\bench\\rules.json",
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(6, "import_rules", {
+      id: "slave-1",
+      path: "E:\\bench\\rules.json",
     });
   });
 });
