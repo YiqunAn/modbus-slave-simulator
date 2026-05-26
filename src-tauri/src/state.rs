@@ -16,20 +16,24 @@ use uuid::Uuid;
 
 pub struct RunningSlave {
     stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    handles: Vec<JoinHandle<()>>,
 }
 
 impl RunningSlave {
     pub fn new(stop: Arc<AtomicBool>, handle: JoinHandle<()>) -> Self {
         Self {
             stop,
-            handle: Some(handle),
+            handles: vec![handle],
         }
+    }
+
+    pub fn add_handle(&mut self, handle: JoinHandle<()>) {
+        self.handles.push(handle);
     }
 
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
+        for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
     }
@@ -42,7 +46,7 @@ impl Drop for RunningSlave {
 }
 
 pub struct AppState {
-    pub runtime: Mutex<SimulationRuntime>,
+    pub runtime: Arc<Mutex<SimulationRuntime>>,
     pub running_slaves: Mutex<HashMap<Uuid, RunningSlave>>,
     pub traffic_events: Arc<Mutex<Vec<TrafficEvent>>>,
     pub traffic_log: Arc<TrafficLogStore>,
@@ -51,7 +55,7 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self {
-            runtime: Mutex::new(SimulationRuntime::new()),
+            runtime: Arc::new(Mutex::new(SimulationRuntime::new())),
             running_slaves: Mutex::new(HashMap::new()),
             traffic_events: Arc::new(Mutex::new(Vec::new())),
             traffic_log: Arc::new(TrafficLogStore::new(default_traffic_log_root())),

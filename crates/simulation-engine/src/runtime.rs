@@ -1,6 +1,7 @@
 use crate::{
     behavior::BehaviorConfig,
     model::{InitialValues, SlaveConfig},
+    rules::{SimulationRule, validate_rule},
 };
 use modbus_core::registers::RegisterStore;
 use modbus_core::types::DataArea;
@@ -37,6 +38,67 @@ impl SimulationRuntime {
 
     pub fn get_slave_mut(&mut self, id: Uuid) -> Option<&mut SlaveRuntime> {
         self.slaves.iter_mut().find(|slave| slave.config.id == id)
+    }
+
+    pub fn get_slave(&self, id: Uuid) -> Option<&SlaveRuntime> {
+        self.slaves.iter().find(|slave| slave.config.id == id)
+    }
+
+    pub fn upsert_rule(
+        &mut self,
+        id: Uuid,
+        rule: SimulationRule,
+    ) -> Result<SimulationRule, String> {
+        validate_rule(&rule).map_err(|error| error.to_string())?;
+        let slave = self
+            .get_slave_mut(id)
+            .ok_or_else(|| format!("slave {id} not found"))?;
+
+        if let Some(existing) = slave
+            .config
+            .rules
+            .iter_mut()
+            .find(|existing| existing.id == rule.id)
+        {
+            *existing = rule.clone();
+        } else {
+            slave.config.rules.push(rule.clone());
+        }
+
+        Ok(rule)
+    }
+
+    pub fn delete_rule(&mut self, id: Uuid, rule_id: Uuid) -> Result<(), String> {
+        let slave = self
+            .get_slave_mut(id)
+            .ok_or_else(|| format!("slave {id} not found"))?;
+        let original_len = slave.config.rules.len();
+        slave.config.rules.retain(|rule| rule.id != rule_id);
+
+        if slave.config.rules.len() == original_len {
+            return Err(format!("rule {rule_id} not found"));
+        }
+
+        Ok(())
+    }
+
+    pub fn set_rule_enabled(
+        &mut self,
+        id: Uuid,
+        rule_id: Uuid,
+        enabled: bool,
+    ) -> Result<SimulationRule, String> {
+        let slave = self
+            .get_slave_mut(id)
+            .ok_or_else(|| format!("slave {id} not found"))?;
+        let rule = slave
+            .config
+            .rules
+            .iter_mut()
+            .find(|rule| rule.id == rule_id)
+            .ok_or_else(|| format!("rule {rule_id} not found"))?;
+        rule.enabled = enabled;
+        Ok(rule.clone())
     }
 
     pub fn slaves(&self) -> &[SlaveRuntime] {
@@ -80,6 +142,8 @@ fn store_from_initial_values(initial_values: &InitialValues) -> Arc<Mutex<Regist
 mod tests {
     use super::SimulationRuntime;
     use crate::model::SlaveConfig;
+    use crate::rules::{AreaRange, RuleAction, RuleKind, RuleTrigger, SimulationRule};
+    use modbus_core::types::DataArea;
 
     #[test]
     fn adds_slave_runtime() {
@@ -124,5 +188,50 @@ mod tests {
 
         assert_eq!(store.read_bit(DataArea::DiscreteInputs, 1), Some(true));
         assert_eq!(store.read_register(DataArea::InputRegisters, 3), Some(44));
+    }
+
+    #[test]
+    fn upserts_rule_by_slave_id() {
+        let mut runtime = SimulationRuntime::new();
+        let id = runtime.add_slave(SlaveConfig::tcp("TCP", 1, 1502));
+        let mut rule = sample_increment_rule();
+
+        runtime.upsert_rule(id, rule.clone()).unwrap();
+        rule.name = "Increment HR0 quickly".into();
+        runtime.upsert_rule(id, rule.clone()).unwrap();
+
+        assert_eq!(runtime.slaves()[0].config.rules, vec![rule]);
+    }
+
+    #[test]
+    fn toggles_and_deletes_rule_by_slave_id() {
+        let mut runtime = SimulationRuntime::new();
+        let id = runtime.add_slave(SlaveConfig::tcp("TCP", 1, 1502));
+        let rule = sample_increment_rule();
+        let rule_id = rule.id;
+        runtime.upsert_rule(id, rule).unwrap();
+
+        let disabled = runtime.set_rule_enabled(id, rule_id, false).unwrap();
+        assert!(!disabled.enabled);
+        runtime.delete_rule(id, rule_id).unwrap();
+
+        assert!(runtime.slaves()[0].config.rules.is_empty());
+    }
+
+    fn sample_increment_rule() -> SimulationRule {
+        SimulationRule {
+            name: "Increment HR0".into(),
+            kind: RuleKind::Value {
+                target: AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+            },
+            trigger: RuleTrigger::IntervalMs { interval_ms: 100 },
+            action: RuleAction::Increment { step: 1 },
+            ..SimulationRule::mapping(
+                "base",
+                AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+                AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+                RuleAction::Copy,
+            )
+        }
     }
 }

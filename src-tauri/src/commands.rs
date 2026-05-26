@@ -13,14 +13,19 @@ use simulation_engine::events::{TrafficEvent, TrafficStatus};
 use simulation_engine::model::{
     BitValue, InitialValues, RegisterValue, SlaveConfig, TransportConfig,
 };
+use simulation_engine::rule_engine::{RuleContext, apply_rule};
+use simulation_engine::rules::{AreaRange, RuleKind, RuleTrigger, SimulationRule, validate_rule};
 use simulation_engine::runtime::SimulationRuntime;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::State;
 use transport_serial::{
@@ -100,6 +105,20 @@ pub struct ProjectIoResult {
     pub slave_count: usize,
 }
 
+pub type SimulationRuleInput = SimulationRule;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SimulationRuleSummary {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub kind: String,
+    pub trigger: String,
+    pub target: Option<String>,
+    pub source: Option<String>,
+}
+
 fn add_tcp_slave_to_runtime(
     runtime: &mut SimulationRuntime,
     name: String,
@@ -168,6 +187,218 @@ fn running_ids(state: &AppState) -> Result<HashSet<Uuid>, String> {
         .lock()
         .map_err(|_| "running slave lock poisoned".to_string())?;
     Ok(running.keys().copied().collect())
+}
+
+fn summarize_rule(rule: &SimulationRule) -> SimulationRuleSummary {
+    let (kind, source, target) = match &rule.kind {
+        RuleKind::Value { target } => ("value", None, Some(format_area_range(target))),
+        RuleKind::Mapping { source, target } => (
+            "mapping",
+            Some(format_area_range(source)),
+            Some(format_area_range(target)),
+        ),
+        RuleKind::Fault => ("fault", None, None),
+    };
+
+    SimulationRuleSummary {
+        id: rule.id.to_string(),
+        name: rule.name.clone(),
+        enabled: rule.enabled,
+        kind: kind.into(),
+        trigger: format_rule_trigger(&rule.trigger),
+        target,
+        source,
+    }
+}
+
+fn format_area_range(range: &AreaRange) -> String {
+    format!(
+        "{}[{}..{}]",
+        data_area_label(range.area),
+        range.start,
+        range.start.saturating_add(range.quantity.saturating_sub(1))
+    )
+}
+
+fn data_area_label(area: DataArea) -> &'static str {
+    match area {
+        DataArea::Coils => "CO",
+        DataArea::DiscreteInputs => "DI",
+        DataArea::InputRegisters => "IR",
+        DataArea::HoldingRegisters => "HR",
+    }
+}
+
+fn format_rule_trigger(trigger: &RuleTrigger) -> String {
+    match trigger {
+        RuleTrigger::OnSlaveStart => "onSlaveStart".into(),
+        RuleTrigger::IntervalMs { interval_ms } => format!("intervalMs:{interval_ms}"),
+        RuleTrigger::OnRead => "onRead".into(),
+        RuleTrigger::OnWrite => "onWrite".into(),
+        RuleTrigger::OnRequest => "onRequest".into(),
+    }
+}
+
+fn upsert_rule_in_runtime(
+    runtime: &mut SimulationRuntime,
+    id: Uuid,
+    rule: SimulationRule,
+) -> Result<SimulationRuleSummary, String> {
+    runtime
+        .upsert_rule(id, rule)
+        .map(|rule| summarize_rule(&rule))
+}
+
+fn apply_interval_rules_for_slave(runtime: &SimulationRuntime, id: Uuid) -> Result<(), String> {
+    let slave = runtime
+        .get_slave(id)
+        .ok_or_else(|| format!("slave {id} not found"))?;
+    let rules = slave.config.rules.clone();
+    let store = Arc::clone(&slave.store);
+    apply_interval_rules_to_store(id, &rules, store)
+}
+
+fn apply_interval_rules_to_store(
+    slave_id: Uuid,
+    rules: &[SimulationRule],
+    store: Arc<std::sync::Mutex<RegisterStore>>,
+) -> Result<(), String> {
+    let mut store = store
+        .lock()
+        .map_err(|_| "register store lock poisoned".to_string())?;
+    for rule in rules
+        .iter()
+        .filter(|rule| rule.enabled && matches!(rule.trigger, RuleTrigger::IntervalMs { .. }))
+    {
+        if let Err(error) = apply_rule(&mut store, rule, scheduler_rule_context()) {
+            eprintln!(
+                "interval rule {} ({}) failed for slave {slave_id}: {error}",
+                rule.name, rule.id
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn scheduler_rule_context() -> RuleContext {
+    let time_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0);
+    RuleContext {
+        time_ms,
+        write_value: None,
+        random_seed: None,
+    }
+}
+
+fn smallest_interval(rules: &[SimulationRule]) -> Option<Duration> {
+    rules
+        .iter()
+        .filter(|rule| rule.enabled)
+        .filter_map(|rule| match rule.trigger {
+            RuleTrigger::IntervalMs { interval_ms } => Some(interval_ms),
+            _ => None,
+        })
+        .min()
+        .map(Duration::from_millis)
+}
+
+fn spawn_interval_scheduler(
+    runtime: Arc<std::sync::Mutex<SimulationRuntime>>,
+    slave_id: Uuid,
+    stop: Arc<AtomicBool>,
+) -> Result<thread::JoinHandle<()>, String> {
+    thread::Builder::new()
+        .name(format!("rule-scheduler-{slave_id}"))
+        .spawn(move || run_interval_scheduler(runtime, slave_id, stop))
+        .map_err(|error| error.to_string())
+}
+
+fn run_interval_scheduler(
+    runtime: Arc<std::sync::Mutex<SimulationRuntime>>,
+    slave_id: Uuid,
+    stop: Arc<AtomicBool>,
+) {
+    const IDLE_SLEEP: Duration = Duration::from_millis(250);
+    const MIN_SLEEP: Duration = Duration::from_millis(50);
+    let mut last_run: HashMap<Uuid, Instant> = HashMap::new();
+
+    while !stop.load(Ordering::Relaxed) {
+        let snapshot = {
+            let runtime = match runtime.lock() {
+                Ok(runtime) => runtime,
+                Err(_) => {
+                    eprintln!("rule scheduler for slave {slave_id} stopped: runtime lock poisoned");
+                    return;
+                }
+            };
+            let Some(slave) = runtime.get_slave(slave_id) else {
+                return;
+            };
+            (slave.config.rules.clone(), Arc::clone(&slave.store))
+        };
+        let (rules, store) = snapshot;
+        let now = Instant::now();
+        let mut due_rules = Vec::new();
+
+        for rule in rules.iter().filter(|rule| rule.enabled) {
+            let RuleTrigger::IntervalMs { interval_ms } = rule.trigger else {
+                continue;
+            };
+            let interval = Duration::from_millis(interval_ms).max(MIN_SLEEP);
+            let is_due = last_run
+                .get(&rule.id)
+                .map_or(true, |last| now.duration_since(*last) >= interval);
+            if is_due {
+                last_run.insert(rule.id, now);
+                due_rules.push(rule.clone());
+            }
+        }
+
+        if !due_rules.is_empty() {
+            let mut store = match store.lock() {
+                Ok(store) => store,
+                Err(_) => {
+                    eprintln!(
+                        "rule scheduler for slave {slave_id} skipped tick: register store lock poisoned"
+                    );
+                    sleep_with_stop(&stop, MIN_SLEEP);
+                    continue;
+                }
+            };
+            for rule in due_rules {
+                if let Err(error) = apply_rule(&mut store, &rule, scheduler_rule_context()) {
+                    eprintln!(
+                        "interval rule {} ({}) failed for slave {slave_id}: {error}",
+                        rule.name, rule.id
+                    );
+                }
+            }
+        }
+
+        let sleep_for = smallest_interval(&rules)
+            .map(|duration| duration.max(MIN_SLEEP))
+            .unwrap_or(IDLE_SLEEP);
+        sleep_with_stop(&stop, sleep_for);
+    }
+}
+
+fn sleep_with_stop(stop: &AtomicBool, duration: Duration) {
+    const STOP_POLL: Duration = Duration::from_millis(50);
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        thread::sleep((deadline - now).min(STOP_POLL));
+    }
+}
+
+fn parse_rule_id(rule_id: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(rule_id).map_err(|_| format!("invalid rule id {rule_id}"))
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
@@ -440,6 +671,125 @@ pub fn save_project(
 }
 
 #[tauri::command]
+pub fn list_rules(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<SimulationRuleSummary>, String> {
+    let slave_id = parse_slave_id(&id)?;
+    let runtime = state
+        .runtime
+        .lock()
+        .map_err(|_| "runtime lock poisoned".to_string())?;
+    let slave = runtime
+        .get_slave(slave_id)
+        .ok_or_else(|| format!("slave {id} not found"))?;
+    Ok(slave.config.rules.iter().map(summarize_rule).collect())
+}
+
+#[tauri::command]
+pub fn upsert_rule(
+    state: State<'_, AppState>,
+    id: String,
+    rule: SimulationRuleInput,
+) -> Result<SimulationRuleSummary, String> {
+    let slave_id = parse_slave_id(&id)?;
+    let mut runtime = state
+        .runtime
+        .lock()
+        .map_err(|_| "runtime lock poisoned".to_string())?;
+    upsert_rule_in_runtime(&mut runtime, slave_id, rule)
+}
+
+#[tauri::command]
+pub fn delete_rule(state: State<'_, AppState>, id: String, rule_id: String) -> Result<(), String> {
+    let slave_id = parse_slave_id(&id)?;
+    let rule_id = parse_rule_id(&rule_id)?;
+    let mut runtime = state
+        .runtime
+        .lock()
+        .map_err(|_| "runtime lock poisoned".to_string())?;
+    runtime.delete_rule(slave_id, rule_id)
+}
+
+#[tauri::command]
+pub fn set_rule_enabled(
+    state: State<'_, AppState>,
+    id: String,
+    rule_id: String,
+    enabled: bool,
+) -> Result<SimulationRuleSummary, String> {
+    let slave_id = parse_slave_id(&id)?;
+    let rule_id = parse_rule_id(&rule_id)?;
+    let mut runtime = state
+        .runtime
+        .lock()
+        .map_err(|_| "runtime lock poisoned".to_string())?;
+    runtime
+        .set_rule_enabled(slave_id, rule_id, enabled)
+        .map(|rule| summarize_rule(&rule))
+}
+
+#[tauri::command]
+pub fn export_rules(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+) -> Result<ProjectIoResult, String> {
+    let slave_id = parse_slave_id(&id)?;
+    let (rules, slave_name) = {
+        let runtime = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime lock poisoned".to_string())?;
+        let slave = runtime
+            .get_slave(slave_id)
+            .ok_or_else(|| format!("slave {id} not found"))?;
+        (slave.config.rules.clone(), slave.config.name.clone())
+    };
+    let path = PathBuf::from(path);
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(&rules).map_err(|error| error.to_string())?;
+    fs::write(&path, json).map_err(|error| error.to_string())?;
+
+    Ok(ProjectIoResult {
+        path: path.display().to_string(),
+        name: slave_name,
+        slave_count: rules.len(),
+    })
+}
+
+#[tauri::command]
+pub fn import_rules(
+    state: State<'_, AppState>,
+    id: String,
+    path: String,
+) -> Result<Vec<SimulationRuleSummary>, String> {
+    let slave_id = parse_slave_id(&id)?;
+    let json = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let rules: Vec<SimulationRule> =
+        serde_json::from_str(&json).map_err(|error| error.to_string())?;
+    for rule in &rules {
+        validate_rule(rule).map_err(|error| error.to_string())?;
+    }
+
+    let mut runtime = state
+        .runtime
+        .lock()
+        .map_err(|_| "runtime lock poisoned".to_string())?;
+    let mut summaries = Vec::with_capacity(rules.len());
+    for rule in rules {
+        summaries.push(upsert_rule_in_runtime(&mut runtime, slave_id, rule)?);
+    }
+
+    Ok(summaries)
+}
+
+#[tauri::command]
 pub fn open_project(state: State<'_, AppState>, path: String) -> Result<ProjectIoResult, String> {
     let running = {
         let mut running = state
@@ -500,6 +850,7 @@ pub fn start_slave(state: State<'_, AppState>, id: String) -> Result<SlaveContro
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_thread = Arc::clone(&stop);
+    let stop_for_scheduler = Arc::clone(&stop);
     let slave_name = slave.config.name.clone();
     let unit_id = slave.config.unit_id;
 
@@ -607,7 +958,11 @@ pub fn start_slave(state: State<'_, AppState>, id: String) -> Result<SlaveContro
         }
     };
 
-    running.insert(slave_id, crate::state::RunningSlave::new(stop, handle));
+    let mut running_slave = crate::state::RunningSlave::new(stop, handle);
+    let scheduler =
+        spawn_interval_scheduler(Arc::clone(&state.runtime), slave_id, stop_for_scheduler)?;
+    running_slave.add_handle(scheduler);
+    running.insert(slave_id, running_slave);
 
     Ok(SlaveControlResult {
         id,
@@ -821,10 +1176,12 @@ pub fn test_rtu_port(port_name: String, baud_rate: u32) -> Result<String, String
 mod tests {
     use super::{
         RegisterValueSummary, add_rtu_slave_to_runtime, add_tcp_slave_to_runtime,
-        initial_values_from_store, load_runtime_project, read_area_values,
-        read_holding_register_values, save_runtime_project, summarize_slaves,
+        apply_interval_rules_for_slave, initial_values_from_store, load_runtime_project,
+        read_area_values, read_holding_register_values, save_runtime_project, summarize_slaves,
+        upsert_rule_in_runtime,
     };
     use modbus_core::types::DataArea;
+    use simulation_engine::rules::{AreaRange, RuleAction, RuleKind, RuleTrigger, SimulationRule};
     use simulation_engine::runtime::SimulationRuntime;
     use std::{collections::HashSet, fs, path::PathBuf};
     use uuid::Uuid;
@@ -952,6 +1309,23 @@ mod tests {
     }
 
     #[test]
+    fn saves_and_loads_runtime_project_rules() {
+        let path = temp_project_path("project-rules-roundtrip");
+        let mut runtime = SimulationRuntime::new();
+        let id = runtime.add_slave(simulation_engine::model::SlaveConfig::tcp("TCP", 1, 1502));
+        let rule = sample_increment_rule();
+        upsert_rule_in_runtime(&mut runtime, id, rule.clone()).unwrap();
+
+        save_runtime_project(&runtime, &path, "Rules bench".into()).unwrap();
+        let mut loaded_runtime = SimulationRuntime::new();
+        load_runtime_project(&mut loaded_runtime, &path).unwrap();
+
+        assert_eq!(loaded_runtime.slaves()[0].config.rules, vec![rule]);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn snapshots_all_data_areas_from_store() {
         let mut runtime = SimulationRuntime::new();
         add_rtu_slave_to_runtime(
@@ -1015,5 +1389,49 @@ mod tests {
                 value: 22
             }]
         );
+    }
+
+    #[test]
+    fn adds_rule_to_selected_slave() {
+        let mut runtime = SimulationRuntime::new();
+        let id = runtime.add_slave(simulation_engine::model::SlaveConfig::tcp("TCP", 1, 1502));
+        let rule = sample_increment_rule();
+
+        upsert_rule_in_runtime(&mut runtime, id, rule.clone()).unwrap();
+
+        assert_eq!(runtime.slaves()[0].config.rules, vec![rule]);
+    }
+
+    #[test]
+    fn interval_rule_updates_store_when_tick_runs() {
+        let mut runtime = SimulationRuntime::new();
+        let id = runtime.add_slave(simulation_engine::model::SlaveConfig::tcp("TCP", 1, 1502));
+        upsert_rule_in_runtime(&mut runtime, id, sample_increment_rule()).unwrap();
+
+        apply_interval_rules_for_slave(&runtime, id).unwrap();
+
+        let value = runtime.slaves()[0]
+            .store
+            .lock()
+            .unwrap()
+            .read_register(DataArea::HoldingRegisters, 0);
+        assert_eq!(value, Some(1));
+    }
+
+    fn sample_increment_rule() -> SimulationRule {
+        SimulationRule {
+            name: "Increment HR0".into(),
+            kind: RuleKind::Value {
+                target: AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+            },
+            trigger: RuleTrigger::IntervalMs { interval_ms: 100 },
+            action: RuleAction::Increment { step: 1 },
+            ..SimulationRule::mapping(
+                "base",
+                AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+                AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+                RuleAction::Copy,
+            )
+        }
     }
 }
