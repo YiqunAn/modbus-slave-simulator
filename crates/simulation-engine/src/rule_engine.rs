@@ -11,21 +11,36 @@ pub struct RuleRequestContext {
     pub area: Option<DataArea>,
     pub start: Option<u16>,
     pub quantity: Option<u16>,
+    pub ranges: Vec<RuleRequestRange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuleRequestRange {
+    pub area: DataArea,
+    pub start: u16,
+    pub quantity: u16,
 }
 
 impl RuleRequestContext {
     pub fn from_pdu(unit_id: u8, pdu: &[u8]) -> Result<Self, RuleRequestError> {
         let function_code = *pdu.first().ok_or(RuleRequestError::EmptyPdu)?;
-        let (area, start, quantity) = parse_request_range(function_code, pdu)?;
+        let parsed = parse_request_ranges(function_code, pdu);
         Ok(Self {
             unit_id,
             function_code,
             pdu: pdu.to_vec(),
-            area,
-            start,
-            quantity,
+            area: parsed.primary.map(|range| range.area),
+            start: parsed.primary.map(|range| range.start),
+            quantity: parsed.primary.map(|range| range.quantity),
+            ranges: parsed.ranges,
         })
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedRequestRanges {
+    primary: Option<RuleRequestRange>,
+    ranges: Vec<RuleRequestRange>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -47,13 +62,31 @@ pub fn decide_fault(
     rules: &[SimulationRule],
     request: &RuleRequestContext,
 ) -> Option<FaultDecision> {
+    decide_fault_with_rule(rules, request).map(|decision| decision.decision)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaultRuleDecision {
+    pub rule_id: uuid::Uuid,
+    pub rule_name: String,
+    pub decision: FaultDecision,
+}
+
+pub fn decide_fault_with_rule(
+    rules: &[SimulationRule],
+    request: &RuleRequestContext,
+) -> Option<FaultRuleDecision> {
     rules
         .iter()
         .filter(|rule| rule.enabled)
         .filter(|rule| matches!(rule.kind, RuleKind::Fault))
         .filter(|rule| matches_request(rule, request))
         .find_map(|rule| match &rule.action {
-            RuleAction::Fault { effect } => Some(fault_decision(effect)),
+            RuleAction::Fault { effect } => Some(FaultRuleDecision {
+                rule_id: rule.id,
+                rule_name: rule.name.clone(),
+                decision: fault_decision(effect),
+            }),
             _ => None,
         })
 }
@@ -89,18 +122,27 @@ fn matcher_matches_request(matcher: &RequestMatcher, request: &RuleRequestContex
     {
         return false;
     }
-    if matcher.area.is_some_and(|area| Some(area) != request.area) {
+    if matcher.area.is_some() || matcher.start.is_some() || matcher.quantity.is_some() {
+        return request
+            .ranges
+            .iter()
+            .any(|range| matcher_matches_range(matcher, range));
+    }
+
+    true
+}
+
+fn matcher_matches_range(matcher: &RequestMatcher, range: &RuleRequestRange) -> bool {
+    if matcher.area.is_some_and(|area| area != range.area) {
         return false;
     }
     if let Some(start) = matcher.start {
-        let Some(request_start) = request.start else {
-            return false;
-        };
-        let matcher_quantity = matcher.quantity.unwrap_or(1);
-        let request_quantity = request.quantity.unwrap_or(1);
-        if !ranges_overlap(start, matcher_quantity, request_start, request_quantity) {
-            return false;
-        }
+        return ranges_overlap(
+            start,
+            matcher.quantity.unwrap_or(1),
+            range.start,
+            range.quantity,
+        );
     }
 
     true
@@ -117,32 +159,51 @@ fn ranges_overlap(
     u32::from(left_start) < right_end && u32::from(right_start) < left_end
 }
 
-fn parse_request_range(
-    function_code: u8,
-    pdu: &[u8],
-) -> Result<(Option<DataArea>, Option<u16>, Option<u16>), RuleRequestError> {
-    let area = match function_code {
+fn parse_request_ranges(function_code: u8, pdu: &[u8]) -> ParsedRequestRanges {
+    let ranges = match function_code {
+        0x01 | 0x02 | 0x03 | 0x04 | 0x0F | 0x10 if pdu.len() >= 5 => {
+            vec![RuleRequestRange {
+                area: function_area(function_code).expect("function has data area"),
+                start: u16::from_be_bytes([pdu[1], pdu[2]]),
+                quantity: u16::from_be_bytes([pdu[3], pdu[4]]),
+            }]
+        }
+        0x05 | 0x06 | 0x16 if pdu.len() >= 3 => {
+            vec![RuleRequestRange {
+                area: function_area(function_code).expect("function has data area"),
+                start: u16::from_be_bytes([pdu[1], pdu[2]]),
+                quantity: 1,
+            }]
+        }
+        0x17 if pdu.len() >= 9 => vec![
+            RuleRequestRange {
+                area: DataArea::HoldingRegisters,
+                start: u16::from_be_bytes([pdu[1], pdu[2]]),
+                quantity: u16::from_be_bytes([pdu[3], pdu[4]]),
+            },
+            RuleRequestRange {
+                area: DataArea::HoldingRegisters,
+                start: u16::from_be_bytes([pdu[5], pdu[6]]),
+                quantity: u16::from_be_bytes([pdu[7], pdu[8]]),
+            },
+        ],
+        _ => Vec::new(),
+    };
+
+    ParsedRequestRanges {
+        primary: ranges.first().copied(),
+        ranges,
+    }
+}
+
+fn function_area(function_code: u8) -> Option<DataArea> {
+    match function_code {
         0x01 | 0x05 | 0x0F => Some(DataArea::Coils),
         0x02 => Some(DataArea::DiscreteInputs),
         0x03 | 0x06 | 0x10 | 0x16 | 0x17 => Some(DataArea::HoldingRegisters),
         0x04 => Some(DataArea::InputRegisters),
         _ => None,
-    };
-    let (start, quantity) = match function_code {
-        0x01 | 0x02 | 0x03 | 0x04 | 0x0F | 0x10 if pdu.len() >= 5 => (
-            Some(u16::from_be_bytes([pdu[1], pdu[2]])),
-            Some(u16::from_be_bytes([pdu[3], pdu[4]])),
-        ),
-        0x05 | 0x06 if pdu.len() >= 3 => (Some(u16::from_be_bytes([pdu[1], pdu[2]])), Some(1)),
-        0x16 if pdu.len() >= 3 => (Some(u16::from_be_bytes([pdu[1], pdu[2]])), Some(1)),
-        0x17 if pdu.len() >= 5 => (
-            Some(u16::from_be_bytes([pdu[1], pdu[2]])),
-            Some(u16::from_be_bytes([pdu[3], pdu[4]])),
-        ),
-        _ => (None, None),
-    };
-
-    Ok((area, start, quantity))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -405,6 +466,23 @@ mod tests {
         let request = RuleRequestContext::from_pdu(1, &[0x03, 0x00, 0x0A, 0x00, 0x01]).unwrap();
 
         assert_eq!(decide_fault(&[rule], &request), None);
+    }
+
+    #[test]
+    fn read_write_multiple_registers_fault_matches_write_range() {
+        let rule = forced_exception_rule(0x17, 10, 1, 2);
+        let request = RuleRequestContext::from_pdu(
+            1,
+            &[
+                0x17, 0x00, 0x64, 0x00, 0x01, 0x00, 0x0A, 0x00, 0x01, 0x02, 0x12, 0x34,
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            decide_fault(&[rule], &request),
+            Some(FaultDecision::ForceException { code: 2 })
+        );
     }
 
     #[test]

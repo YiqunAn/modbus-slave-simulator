@@ -3,9 +3,9 @@ use modbus_core::{
     frame::rtu::{build_rtu, parse_rtu},
     functions::handle_pdu,
     registers::RegisterStore,
+    types::DataArea,
 };
 use serialport::{DataBits, Parity, SerialPort, StopBits};
-use simulation_engine::rule_engine::RuleRequestContext;
 use std::{
     io::{Read, Write},
     sync::{
@@ -34,10 +34,35 @@ pub struct SerialTrafficEvent {
 
 pub type SerialTrafficCallback = Arc<dyn Fn(SerialTrafficEvent) + Send + Sync + 'static>;
 pub type RtuRequestHook = Arc<
-    dyn Fn(&RuleRequestContext, &mut RegisterStore) -> RtuRequestDecision + Send + Sync + 'static,
+    dyn Fn(&RtuRequestContext, &mut RegisterStore) -> RtuRequestDecision + Send + Sync + 'static,
 >;
 pub type RtuResponseHook =
-    Arc<dyn Fn(&RuleRequestContext, &mut RegisterStore, &[u8]) + Send + Sync + 'static>;
+    Arc<dyn Fn(&RtuRequestContext, &mut RegisterStore, &[u8]) + Send + Sync + 'static>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtuRequestContext {
+    pub unit_id: u8,
+    pub function_code: u8,
+    pub pdu: Vec<u8>,
+    pub area: Option<DataArea>,
+    pub start: Option<u16>,
+    pub quantity: Option<u16>,
+}
+
+impl RtuRequestContext {
+    fn from_pdu(unit_id: u8, pdu: &[u8]) -> Option<Self> {
+        let function_code = *pdu.first()?;
+        let (area, start, quantity) = request_range(function_code, pdu);
+        Some(Self {
+            unit_id,
+            function_code,
+            pdu: pdu.to_vec(),
+            area,
+            start,
+            quantity,
+        })
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct RtuBehaviorHooks {
@@ -45,13 +70,13 @@ pub struct RtuBehaviorHooks {
     pub response: Option<RtuResponseHook>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RtuRequestDecision {
     Continue,
     Delay { delay_ms: u64 },
-    NoResponse,
+    NoResponse { message: String },
     ForceException { code: u8 },
-    CorruptCrc,
+    CorruptCrc { message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,7 +164,8 @@ fn rtu_response_plan(
     if frame.unit_id != unit_id {
         return Ok(RtuResponsePlan::Ignore);
     }
-    let request_context = RuleRequestContext::from_pdu(frame.unit_id, &frame.pdu)?;
+    let request_context = RtuRequestContext::from_pdu(frame.unit_id, &frame.pdu)
+        .ok_or_else(|| anyhow!("empty PDU"))?;
     let function_code = request_context.function_code;
     let decision = behavior_hooks
         .request
@@ -150,7 +176,7 @@ fn rtu_response_plan(
     match decision {
         RtuRequestDecision::Continue
         | RtuRequestDecision::Delay { .. }
-        | RtuRequestDecision::CorruptCrc => {
+        | RtuRequestDecision::CorruptCrc { .. } => {
             let response_pdu = handle_pdu(store, &frame.pdu);
             if !is_exception_pdu(&response_pdu)
                 && let Some(hook) = &behavior_hooks.response
@@ -158,10 +184,10 @@ fn rtu_response_plan(
                 hook(&request_context, store, &response_pdu);
             }
             let mut response = build_rtu(frame.unit_id, &response_pdu);
-            let status_override = if matches!(decision, RtuRequestDecision::CorruptCrc) {
+            let status_override = if let RtuRequestDecision::CorruptCrc { message } = &decision {
                 corrupt_crc(&mut response);
                 Some(SerialTrafficStatus::Transport {
-                    message: "corrupt crc".into(),
+                    message: message.clone(),
                 })
             } else {
                 None
@@ -180,7 +206,7 @@ fn rtu_response_plan(
             delay_ms: None,
             status_override: None,
         }),
-        RtuRequestDecision::NoResponse => Ok(RtuResponsePlan::Skip("no response".into())),
+        RtuRequestDecision::NoResponse { message } => Ok(RtuResponsePlan::Skip(message)),
     }
 }
 
@@ -299,8 +325,11 @@ pub fn run_rtu_slave_with_port_traffic_and_behavior(
                 delay_ms,
                 status_override,
             } => {
-                if let Some(delay_ms) = delay_ms {
-                    std::thread::sleep(Duration::from_millis(delay_ms));
+                if let Some(delay_ms) = delay_ms
+                    && !sleep_with_stop(Duration::from_millis(delay_ms), &stop)
+                {
+                    frame_buf.clear();
+                    continue;
                 }
                 if let Some(callback) = &traffic_callback {
                     callback(serial_traffic_event_with_status(
@@ -398,6 +427,46 @@ fn corrupt_crc(response: &mut [u8]) {
     }
 }
 
+fn request_range(function_code: u8, pdu: &[u8]) -> (Option<DataArea>, Option<u16>, Option<u16>) {
+    let area = match function_code {
+        0x01 | 0x05 | 0x0F => Some(DataArea::Coils),
+        0x02 => Some(DataArea::DiscreteInputs),
+        0x03 | 0x06 | 0x10 | 0x16 | 0x17 => Some(DataArea::HoldingRegisters),
+        0x04 => Some(DataArea::InputRegisters),
+        _ => None,
+    };
+    let (start, quantity) = match function_code {
+        0x01 | 0x02 | 0x03 | 0x04 | 0x0F | 0x10 if pdu.len() >= 5 => (
+            Some(u16::from_be_bytes([pdu[1], pdu[2]])),
+            Some(u16::from_be_bytes([pdu[3], pdu[4]])),
+        ),
+        0x05 | 0x06 | 0x16 if pdu.len() >= 3 => {
+            (Some(u16::from_be_bytes([pdu[1], pdu[2]])), Some(1))
+        }
+        0x17 if pdu.len() >= 5 => (
+            Some(u16::from_be_bytes([pdu[1], pdu[2]])),
+            Some(u16::from_be_bytes([pdu[3], pdu[4]])),
+        ),
+        _ => (None, None),
+    };
+    (area, start, quantity)
+}
+
+fn sleep_with_stop(duration: Duration, stop: &AtomicBool) -> bool {
+    const CHUNK: Duration = Duration::from_millis(50);
+    let started = Instant::now();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= duration {
+            return true;
+        }
+        std::thread::sleep((duration - elapsed).min(CHUNK));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -411,6 +480,7 @@ mod tests {
         types::DataArea,
     };
     use serialport::{DataBits, Parity, StopBits};
+    use std::time::Duration;
 
     #[test]
     fn handles_read_holding_registers_over_rtu() {
@@ -449,7 +519,9 @@ mod tests {
         let mut store = RegisterStore::new_full_range();
         let request = build_rtu(1, &[0x03, 0x00, 0x00, 0x00, 0x01]);
         let hooks = RtuBehaviorHooks {
-            request: Some(std::sync::Arc::new(|_, _| RtuRequestDecision::CorruptCrc)),
+            request: Some(std::sync::Arc::new(|_, _| RtuRequestDecision::CorruptCrc {
+                message: "corrupt crc".into(),
+            })),
             response: None,
         };
 
@@ -530,5 +602,14 @@ mod tests {
         assert_eq!(settings.parity, Parity::Even);
         assert_eq!(settings.data_bits, DataBits::Seven);
         assert_eq!(settings.stop_bits, StopBits::Two);
+    }
+
+    #[test]
+    fn delay_sleep_stops_when_stop_flag_is_set() {
+        let stop = std::sync::atomic::AtomicBool::new(true);
+
+        let completed = super::sleep_with_stop(Duration::from_secs(60), &stop);
+
+        assert!(!completed);
     }
 }

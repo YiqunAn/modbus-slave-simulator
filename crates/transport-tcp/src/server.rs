@@ -1,6 +1,7 @@
 use anyhow::{Result, anyhow};
-use modbus_core::{frame::mbap::parse_mbap, functions::handle_pdu, registers::RegisterStore};
-use simulation_engine::rule_engine::RuleRequestContext;
+use modbus_core::{
+    frame::mbap::parse_mbap, functions::handle_pdu, registers::RegisterStore, types::DataArea,
+};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -32,10 +33,35 @@ pub struct TcpTrafficEvent {
 pub type TcpTrafficCallback = Arc<dyn Fn(TcpTrafficEvent) + Send + Sync + 'static>;
 
 pub type TcpRequestHook = Arc<
-    dyn Fn(&RuleRequestContext, &mut RegisterStore) -> TcpRequestDecision + Send + Sync + 'static,
+    dyn Fn(&TcpRequestContext, &mut RegisterStore) -> TcpRequestDecision + Send + Sync + 'static,
 >;
 pub type TcpResponseHook =
-    Arc<dyn Fn(&RuleRequestContext, &mut RegisterStore, &[u8]) + Send + Sync + 'static>;
+    Arc<dyn Fn(&TcpRequestContext, &mut RegisterStore, &[u8]) + Send + Sync + 'static>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TcpRequestContext {
+    pub unit_id: u8,
+    pub function_code: u8,
+    pub pdu: Vec<u8>,
+    pub area: Option<DataArea>,
+    pub start: Option<u16>,
+    pub quantity: Option<u16>,
+}
+
+impl TcpRequestContext {
+    fn from_pdu(unit_id: u8, pdu: &[u8]) -> Option<Self> {
+        let function_code = *pdu.first()?;
+        let (area, start, quantity) = request_range(function_code, pdu);
+        Some(Self {
+            unit_id,
+            function_code,
+            pdu: pdu.to_vec(),
+            area,
+            start,
+            quantity,
+        })
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct TcpBehaviorHooks {
@@ -43,13 +69,13 @@ pub struct TcpBehaviorHooks {
     pub response: Option<TcpResponseHook>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TcpRequestDecision {
     Continue,
     Delay { delay_ms: u64 },
-    NoResponse,
+    NoResponse { message: String },
     ForceException { code: u8 },
-    Disconnect,
+    Disconnect { message: String },
 }
 
 pub async fn run_tcp_slave(
@@ -119,10 +145,14 @@ async fn serve_listener_with_behavior(
         let store = Arc::clone(&store);
         let traffic_callback = traffic_callback.clone();
         let behavior_hooks = behavior_hooks.clone();
+        let stop_for_connection = Arc::clone(&stop);
         tokio::spawn(async move {
             let mut buf = [0u8; 260];
             // Skeleton framing: this assumes each read yields exactly one complete MBAP frame.
             while let Ok(n) = socket.read(&mut buf).await {
+                if stop_for_connection.load(Ordering::Relaxed) {
+                    break;
+                }
                 if n == 0 {
                     break;
                 }
@@ -135,7 +165,7 @@ async fn serve_listener_with_behavior(
                     continue;
                 }
                 let function_code = frame.pdu.first().copied().unwrap_or(0);
-                let Ok(request_context) = RuleRequestContext::from_pdu(frame.unit_id, &frame.pdu)
+                let Some(request_context) = TcpRequestContext::from_pdu(frame.unit_id, &frame.pdu)
                 else {
                     break;
                 };
@@ -168,11 +198,11 @@ async fn serve_listener_with_behavior(
                             response_pdu: vec![function_code | 0x80, code],
                             delay_ms: None,
                         },
-                        TcpRequestDecision::NoResponse => {
-                            TcpResponsePlan::Skip("no response".into())
+                        TcpRequestDecision::NoResponse { message } => {
+                            TcpResponsePlan::Skip(message)
                         }
-                        TcpRequestDecision::Disconnect => {
-                            TcpResponsePlan::Disconnect("tcp disconnect".into())
+                        TcpRequestDecision::Disconnect { message } => {
+                            TcpResponsePlan::Disconnect(message)
                         }
                     }
                 };
@@ -208,8 +238,10 @@ async fn serve_listener_with_behavior(
                 response.extend_from_slice(&length.to_be_bytes());
                 response.push(frame.unit_id);
                 response.extend_from_slice(&response_pdu);
-                if let Some(delay_ms) = delay_ms {
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                if let Some(delay_ms) = delay_ms
+                    && !sleep_with_stop(Duration::from_millis(delay_ms), &stop_for_connection).await
+                {
+                    break;
                 }
                 if socket.write_all(&response).await.is_err() {
                     break;
@@ -252,6 +284,46 @@ fn is_exception_pdu(response_pdu: &[u8]) -> bool {
     response_pdu
         .first()
         .is_some_and(|function| function & 0x80 != 0)
+}
+
+fn request_range(function_code: u8, pdu: &[u8]) -> (Option<DataArea>, Option<u16>, Option<u16>) {
+    let area = match function_code {
+        0x01 | 0x05 | 0x0F => Some(DataArea::Coils),
+        0x02 => Some(DataArea::DiscreteInputs),
+        0x03 | 0x06 | 0x10 | 0x16 | 0x17 => Some(DataArea::HoldingRegisters),
+        0x04 => Some(DataArea::InputRegisters),
+        _ => None,
+    };
+    let (start, quantity) = match function_code {
+        0x01 | 0x02 | 0x03 | 0x04 | 0x0F | 0x10 if pdu.len() >= 5 => (
+            Some(u16::from_be_bytes([pdu[1], pdu[2]])),
+            Some(u16::from_be_bytes([pdu[3], pdu[4]])),
+        ),
+        0x05 | 0x06 | 0x16 if pdu.len() >= 3 => {
+            (Some(u16::from_be_bytes([pdu[1], pdu[2]])), Some(1))
+        }
+        0x17 if pdu.len() >= 5 => (
+            Some(u16::from_be_bytes([pdu[1], pdu[2]])),
+            Some(u16::from_be_bytes([pdu[3], pdu[4]])),
+        ),
+        _ => (None, None),
+    };
+    (area, start, quantity)
+}
+
+async fn sleep_with_stop(duration: Duration, stop: &AtomicBool) -> bool {
+    const CHUNK: Duration = Duration::from_millis(50);
+    let started = Instant::now();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= duration {
+            return true;
+        }
+        tokio::time::sleep((duration - elapsed).min(CHUNK)).await;
+    }
 }
 
 pub async fn probe_tcp_bind(bind: &str) -> Result<()> {
@@ -452,7 +524,9 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Some(callback),
             TcpBehaviorHooks {
-                request: Some(Arc::new(|_, _| TcpRequestDecision::NoResponse)),
+                request: Some(Arc::new(|_, _| TcpRequestDecision::NoResponse {
+                    message: "no response".into(),
+                })),
                 response: None,
             },
         ));
@@ -467,5 +541,15 @@ mod tests {
             }
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn delay_sleep_stops_when_stop_flag_is_set() {
+        let stop = Arc::new(AtomicBool::new(false));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let completed = super::sleep_with_stop(Duration::from_secs(60), &stop).await;
+
+        assert!(!completed);
     }
 }

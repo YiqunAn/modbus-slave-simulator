@@ -8,4 +8,3 @@ license.workspace = true
 anyhow.workspace = true
 modbus-core = { path = "../modbus-core" }
 serialport.workspace = true
-simulation-engine = { path = "../simulation-engine" }

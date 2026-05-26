@@ -7,5 +7,4 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 modbus-core = { path = "../modbus-core" }
-simulation-engine = { path = "../simulation-engine" }
 tokio.workspace = true

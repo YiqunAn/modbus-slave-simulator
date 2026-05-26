@@ -4293,7 +4293,6 @@ dependencies = [
  "anyhow",
  "modbus-core",
  "serialport",
- "simulation-engine",
 ]
 
 [[package]]
@@ -4302,7 +4301,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "modbus-core",
- "simulation-engine",
  "tokio",
 ]
 

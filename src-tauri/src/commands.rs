@@ -14,7 +14,8 @@ use simulation_engine::model::{
     BitValue, InitialValues, RegisterValue, SlaveConfig, TransportConfig,
 };
 use simulation_engine::rule_engine::{
-    FaultDecision, RuleContext, RuleRequestContext, apply_rule, decide_fault, matches_request,
+    FaultDecision, FaultRuleDecision, RuleContext, RuleRequestContext, apply_rule,
+    decide_fault_with_rule, matches_request,
 };
 use simulation_engine::rules::{
     AreaRange, RequestMatcher, RuleKind, RuleTrigger, SimulationRule, validate_rule,
@@ -33,11 +34,12 @@ use std::{
 };
 use tauri::State;
 use transport_serial::server::{
-    RtuBehaviorHooks, RtuRequestDecision, RtuSerialSettings, SerialTrafficCallback,
-    SerialTrafficStatus, open_rtu_port, run_rtu_slave_with_port_traffic_and_behavior,
+    RtuBehaviorHooks, RtuRequestContext, RtuRequestDecision, RtuSerialSettings,
+    SerialTrafficCallback, SerialTrafficStatus, open_rtu_port,
+    run_rtu_slave_with_port_traffic_and_behavior,
 };
 use transport_tcp::server::{
-    TcpBehaviorHooks, TcpRequestDecision, TcpTrafficCallback, TcpTrafficStatus,
+    TcpBehaviorHooks, TcpRequestContext, TcpRequestDecision, TcpTrafficCallback, TcpTrafficStatus,
     run_tcp_slave_with_traffic_and_behavior,
 };
 use uuid::Uuid;
@@ -137,6 +139,7 @@ fn add_tcp_slave_to_runtime(
         .to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_rtu_slave_to_runtime(
     runtime: &mut SimulationRuntime,
     name: String,
@@ -291,6 +294,7 @@ fn validate_imported_rules(rules: &[SimulationRule]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn apply_interval_rules_for_slave(runtime: &SimulationRuntime, id: Uuid) -> Result<(), String> {
     let slave = runtime
         .get_slave(id)
@@ -300,6 +304,7 @@ fn apply_interval_rules_for_slave(runtime: &SimulationRuntime, id: Uuid) -> Resu
     apply_interval_rules_to_store(id, &rules, store)
 }
 
+#[cfg(test)]
 fn apply_interval_rules_to_store(
     slave_id: Uuid,
     rules: &[SimulationRule],
@@ -464,11 +469,16 @@ fn tcp_behavior_hooks(rules: Vec<SimulationRule>) -> TcpBehaviorHooks {
     let response_rules = rules;
     TcpBehaviorHooks {
         request: Some(Arc::new(move |request, store| {
-            apply_read_mapping_rules(&request_rules, request, store);
-            tcp_request_decision(decide_fault(&request_rules, request))
+            let Some(rule_request) = tcp_rule_request_context(request) else {
+                return TcpRequestDecision::Continue;
+            };
+            apply_read_mapping_rules(&request_rules, &rule_request, store);
+            tcp_request_decision(decide_fault_with_rule(&request_rules, &rule_request))
         })),
         response: Some(Arc::new(move |request, store, response_pdu| {
-            apply_write_mapping_rules(&response_rules, request, response_pdu, store);
+            if let Some(rule_request) = tcp_rule_request_context(request) {
+                apply_write_mapping_rules(&response_rules, &rule_request, response_pdu, store);
+            }
         })),
     }
 }
@@ -478,34 +488,58 @@ fn rtu_behavior_hooks(rules: Vec<SimulationRule>) -> RtuBehaviorHooks {
     let response_rules = rules;
     RtuBehaviorHooks {
         request: Some(Arc::new(move |request, store| {
-            apply_read_mapping_rules(&request_rules, request, store);
-            rtu_request_decision(decide_fault(&request_rules, request))
+            let Some(rule_request) = rtu_rule_request_context(request) else {
+                return RtuRequestDecision::Continue;
+            };
+            apply_read_mapping_rules(&request_rules, &rule_request, store);
+            rtu_request_decision(decide_fault_with_rule(&request_rules, &rule_request))
         })),
         response: Some(Arc::new(move |request, store, response_pdu| {
-            apply_write_mapping_rules(&response_rules, request, response_pdu, store);
+            if let Some(rule_request) = rtu_rule_request_context(request) {
+                apply_write_mapping_rules(&response_rules, &rule_request, response_pdu, store);
+            }
         })),
     }
 }
 
-fn tcp_request_decision(decision: Option<FaultDecision>) -> TcpRequestDecision {
-    match decision {
-        Some(FaultDecision::Delay { delay_ms }) => TcpRequestDecision::Delay { delay_ms },
-        Some(FaultDecision::NoResponse) => TcpRequestDecision::NoResponse,
-        Some(FaultDecision::ForceException { code }) => TcpRequestDecision::ForceException { code },
-        Some(FaultDecision::Disconnect) => TcpRequestDecision::Disconnect,
-        Some(FaultDecision::CorruptCrc) | None => TcpRequestDecision::Continue,
+fn tcp_rule_request_context(request: &TcpRequestContext) -> Option<RuleRequestContext> {
+    RuleRequestContext::from_pdu(request.unit_id, &request.pdu).ok()
+}
+
+fn rtu_rule_request_context(request: &RtuRequestContext) -> Option<RuleRequestContext> {
+    RuleRequestContext::from_pdu(request.unit_id, &request.pdu).ok()
+}
+
+fn tcp_request_decision(decision: Option<FaultRuleDecision>) -> TcpRequestDecision {
+    let Some(decision) = decision else {
+        return TcpRequestDecision::Continue;
+    };
+    match decision.decision {
+        FaultDecision::Delay { delay_ms } => TcpRequestDecision::Delay { delay_ms },
+        FaultDecision::NoResponse => TcpRequestDecision::NoResponse {
+            message: format!("no response by rule {}", decision.rule_name),
+        },
+        FaultDecision::ForceException { code } => TcpRequestDecision::ForceException { code },
+        FaultDecision::Disconnect => TcpRequestDecision::Disconnect {
+            message: format!("tcp disconnect by rule {}", decision.rule_name),
+        },
+        FaultDecision::CorruptCrc => TcpRequestDecision::Continue,
     }
 }
 
-fn rtu_request_decision(decision: Option<FaultDecision>) -> RtuRequestDecision {
-    match decision {
-        Some(FaultDecision::Delay { delay_ms }) => RtuRequestDecision::Delay { delay_ms },
-        Some(FaultDecision::NoResponse) | Some(FaultDecision::Disconnect) => {
-            RtuRequestDecision::NoResponse
-        }
-        Some(FaultDecision::ForceException { code }) => RtuRequestDecision::ForceException { code },
-        Some(FaultDecision::CorruptCrc) => RtuRequestDecision::CorruptCrc,
-        None => RtuRequestDecision::Continue,
+fn rtu_request_decision(decision: Option<FaultRuleDecision>) -> RtuRequestDecision {
+    let Some(decision) = decision else {
+        return RtuRequestDecision::Continue;
+    };
+    match decision.decision {
+        FaultDecision::Delay { delay_ms } => RtuRequestDecision::Delay { delay_ms },
+        FaultDecision::NoResponse | FaultDecision::Disconnect => RtuRequestDecision::NoResponse {
+            message: format!("no response by rule {}", decision.rule_name),
+        },
+        FaultDecision::ForceException { code } => RtuRequestDecision::ForceException { code },
+        FaultDecision::CorruptCrc => RtuRequestDecision::CorruptCrc {
+            message: format!("corrupt CRC by rule {}", decision.rule_name),
+        },
     }
 }
 
@@ -605,7 +639,7 @@ fn run_interval_scheduler(
             let interval = Duration::from_millis(interval_ms).max(MIN_SLEEP);
             let is_due = last_run
                 .get(&rule.id)
-                .map_or(true, |last| now.duration_since(*last) >= interval);
+                .is_none_or(|last| now.duration_since(*last) >= interval);
             if is_due {
                 last_run.insert(rule.id, now);
                 due_rules.push(rule.clone());
@@ -688,7 +722,8 @@ fn traffic_status_label(status: &TrafficStatus) -> String {
     match status {
         TrafficStatus::Ok => "OK".into(),
         TrafficStatus::Exception { code } => format!("Exception {code}"),
-        TrafficStatus::TransportError { .. } => "Transport".into(),
+        TrafficStatus::TransportError { message } if message.is_empty() => "Transport".into(),
+        TrafficStatus::TransportError { message } => format!("Transport: {message}"),
     }
 }
 
@@ -857,6 +892,7 @@ pub fn create_tcp_slave(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn create_rtu_slave(
     state: State<'_, AppState>,
     name: String,
@@ -1397,7 +1433,7 @@ pub fn list_traffic_events(
     Ok(events
         .iter()
         .rev()
-        .filter(|event| filter_id.map_or(true, |id| id == event.slave_id))
+        .filter(|event| filter_id.is_none_or(|id| id == event.slave_id))
         .take(200)
         .map(|event| TrafficEventSummary {
             id: event.id.to_string(),
@@ -1766,6 +1802,18 @@ mod tests {
         apply_write_mapping_rules(&[rule], &request, &[0x17, 0x02, 0x00, 0x00], &mut store);
 
         assert_eq!(store.read_register(DataArea::InputRegisters, 20), Some(77));
+    }
+
+    #[test]
+    fn traffic_status_label_includes_transport_error_message() {
+        assert_eq!(
+            super::traffic_status_label(
+                &simulation_engine::events::TrafficStatus::TransportError {
+                    message: "no response by rule Drop read".into(),
+                }
+            ),
+            "Transport: no response by rule Drop read"
+        );
     }
 
     #[test]
