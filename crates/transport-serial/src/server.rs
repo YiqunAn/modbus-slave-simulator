@@ -5,6 +5,7 @@ use modbus_core::{
     registers::RegisterStore,
 };
 use serialport::{DataBits, Parity, SerialPort, StopBits};
+use simulation_engine::rule_engine::RuleRequestContext;
 use std::{
     io::{Read, Write},
     sync::{
@@ -18,6 +19,7 @@ use std::{
 pub enum SerialTrafficStatus {
     Ok,
     Exception { code: u8 },
+    Transport { message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +33,26 @@ pub struct SerialTrafficEvent {
 }
 
 pub type SerialTrafficCallback = Arc<dyn Fn(SerialTrafficEvent) + Send + Sync + 'static>;
+pub type RtuRequestHook = Arc<
+    dyn Fn(&RuleRequestContext, &mut RegisterStore) -> RtuRequestDecision + Send + Sync + 'static,
+>;
+pub type RtuResponseHook =
+    Arc<dyn Fn(&RuleRequestContext, &mut RegisterStore, &[u8]) + Send + Sync + 'static>;
+
+#[derive(Clone, Default)]
+pub struct RtuBehaviorHooks {
+    pub request: Option<RtuRequestHook>,
+    pub response: Option<RtuResponseHook>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtuRequestDecision {
+    Continue,
+    Delay { delay_ms: u64 },
+    NoResponse,
+    ForceException { code: u8 },
+    CorruptCrc,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtuSerialSettings {
@@ -95,14 +117,74 @@ pub fn handle_rtu_request_for_unit(
     request: &[u8],
     unit_id: u8,
 ) -> Result<Option<Vec<u8>>> {
-    let frame = parse_rtu(request)?;
-    if frame.unit_id != unit_id {
-        return Ok(None);
-    }
-    let response_pdu = handle_pdu(store, &frame.pdu);
-    Ok(Some(build_rtu(frame.unit_id, &response_pdu)))
+    handle_rtu_request_for_unit_with_behavior(store, request, unit_id, &RtuBehaviorHooks::default())
 }
 
+pub fn handle_rtu_request_for_unit_with_behavior(
+    store: &mut RegisterStore,
+    request: &[u8],
+    unit_id: u8,
+    behavior_hooks: &RtuBehaviorHooks,
+) -> Result<Option<Vec<u8>>> {
+    Ok(rtu_response_plan(store, request, unit_id, behavior_hooks)?.into_response())
+}
+
+fn rtu_response_plan(
+    store: &mut RegisterStore,
+    request: &[u8],
+    unit_id: u8,
+    behavior_hooks: &RtuBehaviorHooks,
+) -> Result<RtuResponsePlan> {
+    let frame = parse_rtu(request)?;
+    if frame.unit_id != unit_id {
+        return Ok(RtuResponsePlan::Ignore);
+    }
+    let request_context = RuleRequestContext::from_pdu(frame.unit_id, &frame.pdu)?;
+    let function_code = request_context.function_code;
+    let decision = behavior_hooks
+        .request
+        .as_ref()
+        .map(|hook| hook(&request_context, store))
+        .unwrap_or(RtuRequestDecision::Continue);
+
+    match decision {
+        RtuRequestDecision::Continue
+        | RtuRequestDecision::Delay { .. }
+        | RtuRequestDecision::CorruptCrc => {
+            let response_pdu = handle_pdu(store, &frame.pdu);
+            if !is_exception_pdu(&response_pdu)
+                && let Some(hook) = &behavior_hooks.response
+            {
+                hook(&request_context, store, &response_pdu);
+            }
+            let mut response = build_rtu(frame.unit_id, &response_pdu);
+            let status_override = if matches!(decision, RtuRequestDecision::CorruptCrc) {
+                corrupt_crc(&mut response);
+                Some(SerialTrafficStatus::Transport {
+                    message: "corrupt crc".into(),
+                })
+            } else {
+                None
+            };
+            Ok(RtuResponsePlan::Write {
+                response,
+                delay_ms: match decision {
+                    RtuRequestDecision::Delay { delay_ms } => Some(delay_ms),
+                    _ => None,
+                },
+                status_override,
+            })
+        }
+        RtuRequestDecision::ForceException { code } => Ok(RtuResponsePlan::Write {
+            response: build_rtu(frame.unit_id, &[function_code | 0x80, code]),
+            delay_ms: None,
+            status_override: None,
+        }),
+        RtuRequestDecision::NoResponse => Ok(RtuResponsePlan::Skip("no response".into())),
+    }
+}
+
+#[cfg(test)]
 fn response_for_serial_frame(
     store: &mut RegisterStore,
     request: &[u8],
@@ -111,6 +193,25 @@ fn response_for_serial_frame(
     handle_rtu_request_for_unit(store, request, unit_id)
         .ok()
         .flatten()
+}
+
+enum RtuResponsePlan {
+    Write {
+        response: Vec<u8>,
+        delay_ms: Option<u64>,
+        status_override: Option<SerialTrafficStatus>,
+    },
+    Skip(String),
+    Ignore,
+}
+
+impl RtuResponsePlan {
+    fn into_response(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Write { response, .. } => Some(response),
+            Self::Skip(_) | Self::Ignore => None,
+        }
+    }
 }
 
 pub fn open_rtu_port(settings: &RtuSerialSettings) -> Result<Box<dyn SerialPort>> {
@@ -143,11 +244,29 @@ pub fn run_rtu_slave_with_port(
 }
 
 pub fn run_rtu_slave_with_port_and_traffic(
+    port: Box<dyn SerialPort>,
+    unit_id: u8,
+    store: Arc<Mutex<RegisterStore>>,
+    stop: Arc<AtomicBool>,
+    traffic_callback: Option<SerialTrafficCallback>,
+) -> Result<()> {
+    run_rtu_slave_with_port_traffic_and_behavior(
+        port,
+        unit_id,
+        store,
+        stop,
+        traffic_callback,
+        RtuBehaviorHooks::default(),
+    )
+}
+
+pub fn run_rtu_slave_with_port_traffic_and_behavior(
     mut port: Box<dyn SerialPort>,
     unit_id: u8,
     store: Arc<Mutex<RegisterStore>>,
     stop: Arc<AtomicBool>,
     traffic_callback: Option<SerialTrafficCallback>,
+    behavior_hooks: RtuBehaviorHooks,
 ) -> Result<()> {
     let mut buf = [0u8; 256];
     let mut frame_buf = Vec::with_capacity(256);
@@ -162,34 +281,73 @@ pub fn run_rtu_slave_with_port_and_traffic(
 
         frame_buf.extend_from_slice(&buf[..n]);
         let started = Instant::now();
-        let response = {
+        let response_plan = {
             let mut store = store
                 .lock()
                 .map_err(|_| anyhow!("register store lock poisoned"))?;
-            response_for_serial_frame(&mut store, &frame_buf, unit_id)
+            rtu_response_plan(&mut store, &frame_buf, unit_id, &behavior_hooks).ok()
         };
-        if let Some(response) = response {
-            if let Some(callback) = &traffic_callback {
-                callback(serial_traffic_event(
-                    frame_buf.clone(),
-                    response.clone(),
-                    started.elapsed(),
-                ));
+        let Some(response_plan) = response_plan else {
+            if frame_buf.len() > 256 {
+                frame_buf.clear();
             }
-            port.write_all(&response)?;
-            frame_buf.clear();
-        } else if frame_buf.len() > 256 {
-            frame_buf.clear();
+            continue;
+        };
+        match response_plan {
+            RtuResponsePlan::Write {
+                response,
+                delay_ms,
+                status_override,
+            } => {
+                if let Some(delay_ms) = delay_ms {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+                if let Some(callback) = &traffic_callback {
+                    callback(serial_traffic_event_with_status(
+                        frame_buf.clone(),
+                        response.clone(),
+                        started.elapsed(),
+                        status_override,
+                    ));
+                }
+                port.write_all(&response)?;
+                frame_buf.clear();
+            }
+            RtuResponsePlan::Skip(message) => {
+                if let Some(callback) = &traffic_callback {
+                    callback(serial_transport_event(
+                        frame_buf.clone(),
+                        started.elapsed(),
+                        message,
+                    ));
+                }
+                frame_buf.clear();
+            }
+            RtuResponsePlan::Ignore => {
+                if frame_buf.len() > 256 {
+                    frame_buf.clear();
+                }
+            }
         }
     }
 
     Ok(())
 }
 
+#[cfg(test)]
 fn serial_traffic_event(
     request: Vec<u8>,
     response: Vec<u8>,
     elapsed: Duration,
+) -> SerialTrafficEvent {
+    serial_traffic_event_with_status(request, response, elapsed, None)
+}
+
+fn serial_traffic_event_with_status(
+    request: Vec<u8>,
+    response: Vec<u8>,
+    elapsed: Duration,
+    status_override: Option<SerialTrafficStatus>,
 ) -> SerialTrafficEvent {
     let status = if response
         .get(1)
@@ -209,14 +367,42 @@ fn serial_traffic_event(
         request,
         response,
         elapsed_ms: elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
-        status,
+        status: status_override.unwrap_or(status),
+    }
+}
+
+fn serial_transport_event(
+    request: Vec<u8>,
+    elapsed: Duration,
+    message: String,
+) -> SerialTrafficEvent {
+    SerialTrafficEvent {
+        unit_id: request.first().copied().unwrap_or(0),
+        function_code: request.get(1).copied().unwrap_or(0),
+        request,
+        response: Vec::new(),
+        elapsed_ms: elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
+        status: SerialTrafficStatus::Transport { message },
+    }
+}
+
+fn is_exception_pdu(response_pdu: &[u8]) -> bool {
+    response_pdu
+        .first()
+        .is_some_and(|function| function & 0x80 != 0)
+}
+
+fn corrupt_crc(response: &mut [u8]) {
+    if let Some(byte) = response.last_mut() {
+        *byte ^= 0xFF;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        RtuSerialSettings, SerialTrafficStatus, handle_rtu_request, handle_rtu_request_for_unit,
+        RtuBehaviorHooks, RtuRequestDecision, RtuSerialSettings, SerialTrafficStatus,
+        handle_rtu_request, handle_rtu_request_for_unit, handle_rtu_request_for_unit_with_behavior,
         response_for_serial_frame, serial_traffic_event,
     };
     use modbus_core::{
@@ -237,6 +423,41 @@ mod tests {
 
         assert_eq!(parsed.unit_id, 1);
         assert_eq!(parsed.pdu, vec![0x03, 0x02, 0x12, 0x34]);
+    }
+
+    #[test]
+    fn fault_hook_can_force_exception_response_over_rtu() {
+        let mut store = RegisterStore::new_full_range();
+        let request = build_rtu(1, &[0x03, 0x00, 0x00, 0x00, 0x01]);
+        let hooks = RtuBehaviorHooks {
+            request: Some(std::sync::Arc::new(|_, _| {
+                RtuRequestDecision::ForceException { code: 2 }
+            })),
+            response: None,
+        };
+
+        let response = handle_rtu_request_for_unit_with_behavior(&mut store, &request, 1, &hooks)
+            .unwrap()
+            .unwrap();
+        let parsed = parse_rtu(&response).unwrap();
+
+        assert_eq!(parsed.pdu, vec![0x83, 0x02]);
+    }
+
+    #[test]
+    fn fault_hook_can_corrupt_response_crc_over_rtu() {
+        let mut store = RegisterStore::new_full_range();
+        let request = build_rtu(1, &[0x03, 0x00, 0x00, 0x00, 0x01]);
+        let hooks = RtuBehaviorHooks {
+            request: Some(std::sync::Arc::new(|_, _| RtuRequestDecision::CorruptCrc)),
+            response: None,
+        };
+
+        let response = handle_rtu_request_for_unit_with_behavior(&mut store, &request, 1, &hooks)
+            .unwrap()
+            .unwrap();
+
+        assert!(parse_rtu(&response).is_err());
     }
 
     #[test]

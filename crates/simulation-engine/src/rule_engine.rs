@@ -1,7 +1,149 @@
-use crate::rules::{AreaRange, RuleAction, RuleKind, SimulationRule};
+use crate::rules::{AreaRange, FaultEffect, RequestMatcher, RuleAction, RuleKind, SimulationRule};
 use automation::rules::{FormulaContext, FormulaError, evaluate_formula};
 use modbus_core::{registers::RegisterStore, types::DataArea};
 use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleRequestContext {
+    pub unit_id: u8,
+    pub function_code: u8,
+    pub pdu: Vec<u8>,
+    pub area: Option<DataArea>,
+    pub start: Option<u16>,
+    pub quantity: Option<u16>,
+}
+
+impl RuleRequestContext {
+    pub fn from_pdu(unit_id: u8, pdu: &[u8]) -> Result<Self, RuleRequestError> {
+        let function_code = *pdu.first().ok_or(RuleRequestError::EmptyPdu)?;
+        let (area, start, quantity) = parse_request_range(function_code, pdu)?;
+        Ok(Self {
+            unit_id,
+            function_code,
+            pdu: pdu.to_vec(),
+            area,
+            start,
+            quantity,
+        })
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RuleRequestError {
+    #[error("empty PDU")]
+    EmptyPdu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultDecision {
+    Delay { delay_ms: u64 },
+    NoResponse,
+    ForceException { code: u8 },
+    Disconnect,
+    CorruptCrc,
+}
+
+pub fn decide_fault(
+    rules: &[SimulationRule],
+    request: &RuleRequestContext,
+) -> Option<FaultDecision> {
+    rules
+        .iter()
+        .filter(|rule| rule.enabled)
+        .filter(|rule| matches!(rule.kind, RuleKind::Fault))
+        .filter(|rule| matches_request(rule, request))
+        .find_map(|rule| match &rule.action {
+            RuleAction::Fault { effect } => Some(fault_decision(effect)),
+            _ => None,
+        })
+}
+
+pub fn matches_request(rule: &SimulationRule, request: &RuleRequestContext) -> bool {
+    matcher_matches_request(&rule.matcher, request)
+}
+
+fn fault_decision(effect: &FaultEffect) -> FaultDecision {
+    match effect {
+        FaultEffect::Delay { delay_ms } => FaultDecision::Delay {
+            delay_ms: *delay_ms,
+        },
+        FaultEffect::NoResponse => FaultDecision::NoResponse,
+        FaultEffect::ForceException { exception_code } => FaultDecision::ForceException {
+            code: *exception_code,
+        },
+        FaultEffect::Disconnect => FaultDecision::Disconnect,
+        FaultEffect::CorruptCrc => FaultDecision::CorruptCrc,
+    }
+}
+
+fn matcher_matches_request(matcher: &RequestMatcher, request: &RuleRequestContext) -> bool {
+    if matcher
+        .unit_id
+        .is_some_and(|unit_id| unit_id != request.unit_id)
+    {
+        return false;
+    }
+    if matcher
+        .function_code
+        .is_some_and(|function_code| function_code != request.function_code)
+    {
+        return false;
+    }
+    if matcher.area.is_some_and(|area| Some(area) != request.area) {
+        return false;
+    }
+    if let Some(start) = matcher.start {
+        let Some(request_start) = request.start else {
+            return false;
+        };
+        let matcher_quantity = matcher.quantity.unwrap_or(1);
+        let request_quantity = request.quantity.unwrap_or(1);
+        if !ranges_overlap(start, matcher_quantity, request_start, request_quantity) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn ranges_overlap(
+    left_start: u16,
+    left_quantity: u16,
+    right_start: u16,
+    right_quantity: u16,
+) -> bool {
+    let left_end = u32::from(left_start) + u32::from(left_quantity.max(1));
+    let right_end = u32::from(right_start) + u32::from(right_quantity.max(1));
+    u32::from(left_start) < right_end && u32::from(right_start) < left_end
+}
+
+fn parse_request_range(
+    function_code: u8,
+    pdu: &[u8],
+) -> Result<(Option<DataArea>, Option<u16>, Option<u16>), RuleRequestError> {
+    let area = match function_code {
+        0x01 | 0x05 | 0x0F => Some(DataArea::Coils),
+        0x02 => Some(DataArea::DiscreteInputs),
+        0x03 | 0x06 | 0x10 | 0x16 | 0x17 => Some(DataArea::HoldingRegisters),
+        0x04 => Some(DataArea::InputRegisters),
+        _ => None,
+    };
+    let (start, quantity) = match function_code {
+        0x01 | 0x02 | 0x03 | 0x04 | 0x0F | 0x10 if pdu.len() >= 5 => (
+            Some(u16::from_be_bytes([pdu[1], pdu[2]])),
+            Some(u16::from_be_bytes([pdu[3], pdu[4]])),
+        ),
+        0x05 | 0x06 if pdu.len() >= 3 => (Some(u16::from_be_bytes([pdu[1], pdu[2]])), Some(1)),
+        0x16 if pdu.len() >= 3 => (Some(u16::from_be_bytes([pdu[1], pdu[2]])), Some(1)),
+        0x17 if pdu.len() >= 5 => (
+            Some(u16::from_be_bytes([pdu[1], pdu[2]])),
+            Some(u16::from_be_bytes([pdu[3], pdu[4]])),
+        ),
+        _ => (None, None),
+    };
+
+    Ok((area, start, quantity))
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuleContext {
@@ -224,8 +366,10 @@ fn ensure_range_in_bounds(range: &AreaRange) -> Result<(), RuleExecutionError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RuleContext, apply_rule};
-    use crate::rules::{AreaRange, RuleAction, SimulationRule};
+    use super::{FaultDecision, RuleContext, RuleRequestContext, apply_rule, decide_fault};
+    use crate::rules::{
+        AreaRange, FaultEffect, RequestMatcher, RuleAction, RuleKind, RuleTrigger, SimulationRule,
+    };
     use modbus_core::{registers::RegisterStore, types::DataArea};
 
     #[test]
@@ -242,6 +386,25 @@ mod tests {
         apply_rule(&mut store, &rule, RuleContext::manual()).unwrap();
 
         assert_eq!(store.read_register(DataArea::InputRegisters, 20), Some(123));
+    }
+
+    #[test]
+    fn forced_exception_matches_function_and_address() {
+        let rule = forced_exception_rule(0x03, 10, 2, 2);
+        let request = RuleRequestContext::from_pdu(1, &[0x03, 0x00, 0x0A, 0x00, 0x01]).unwrap();
+
+        assert_eq!(
+            decide_fault(&[rule], &request),
+            Some(FaultDecision::ForceException { code: 2 })
+        );
+    }
+
+    #[test]
+    fn non_matching_fault_rule_does_not_apply() {
+        let rule = forced_exception_rule(0x04, 10, 2, 2);
+        let request = RuleRequestContext::from_pdu(1, &[0x03, 0x00, 0x0A, 0x00, 0x01]).unwrap();
+
+        assert_eq!(decide_fault(&[rule], &request), None);
     }
 
     #[test]
@@ -381,6 +544,35 @@ mod tests {
                 "value",
                 AreaRange::new(DataArea::HoldingRegisters, 0, 1),
                 target,
+                RuleAction::Copy,
+            )
+        }
+    }
+
+    fn forced_exception_rule(
+        function_code: u8,
+        start: u16,
+        quantity: u16,
+        exception_code: u8,
+    ) -> SimulationRule {
+        SimulationRule {
+            name: "fault".into(),
+            kind: RuleKind::Fault,
+            trigger: RuleTrigger::OnRequest,
+            matcher: RequestMatcher {
+                unit_id: Some(1),
+                function_code: Some(function_code),
+                area: Some(DataArea::HoldingRegisters),
+                start: Some(start),
+                quantity: Some(quantity),
+            },
+            action: RuleAction::Fault {
+                effect: FaultEffect::ForceException { exception_code },
+            },
+            ..SimulationRule::mapping(
+                "base",
+                AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+                AreaRange::new(DataArea::HoldingRegisters, 0, 1),
                 RuleAction::Copy,
             )
         }

@@ -1,5 +1,6 @@
 use anyhow::{Result, anyhow};
 use modbus_core::{frame::mbap::parse_mbap, functions::handle_pdu, registers::RegisterStore};
+use simulation_engine::rule_engine::RuleRequestContext;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -11,10 +12,11 @@ use tokio::{
     time::{Duration, timeout},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TcpTrafficStatus {
     Ok,
     Exception { code: u8 },
+    Transport { message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +30,27 @@ pub struct TcpTrafficEvent {
 }
 
 pub type TcpTrafficCallback = Arc<dyn Fn(TcpTrafficEvent) + Send + Sync + 'static>;
+
+pub type TcpRequestHook = Arc<
+    dyn Fn(&RuleRequestContext, &mut RegisterStore) -> TcpRequestDecision + Send + Sync + 'static,
+>;
+pub type TcpResponseHook =
+    Arc<dyn Fn(&RuleRequestContext, &mut RegisterStore, &[u8]) + Send + Sync + 'static>;
+
+#[derive(Clone, Default)]
+pub struct TcpBehaviorHooks {
+    pub request: Option<TcpRequestHook>,
+    pub response: Option<TcpResponseHook>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpRequestDecision {
+    Continue,
+    Delay { delay_ms: u64 },
+    NoResponse,
+    ForceException { code: u8 },
+    Disconnect,
+}
 
 pub async fn run_tcp_slave(
     bind: &str,
@@ -46,15 +69,44 @@ pub async fn run_tcp_slave_with_traffic(
     traffic_callback: Option<TcpTrafficCallback>,
 ) -> Result<()> {
     let listener = TcpListener::bind(bind).await?;
-    serve_listener(listener, unit_id, store, stop, traffic_callback).await
+    serve_listener_with_behavior(
+        listener,
+        unit_id,
+        store,
+        stop,
+        traffic_callback,
+        TcpBehaviorHooks::default(),
+    )
+    .await
 }
 
-async fn serve_listener(
+pub async fn run_tcp_slave_with_traffic_and_behavior(
+    bind: &str,
+    unit_id: u8,
+    store: Arc<Mutex<RegisterStore>>,
+    stop: Arc<AtomicBool>,
+    traffic_callback: Option<TcpTrafficCallback>,
+    behavior_hooks: TcpBehaviorHooks,
+) -> Result<()> {
+    let listener = TcpListener::bind(bind).await?;
+    serve_listener_with_behavior(
+        listener,
+        unit_id,
+        store,
+        stop,
+        traffic_callback,
+        behavior_hooks,
+    )
+    .await
+}
+
+async fn serve_listener_with_behavior(
     listener: TcpListener,
     unit_id: u8,
     store: Arc<Mutex<RegisterStore>>,
     stop: Arc<AtomicBool>,
     traffic_callback: Option<TcpTrafficCallback>,
+    behavior_hooks: TcpBehaviorHooks,
 ) -> Result<()> {
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -66,6 +118,7 @@ async fn serve_listener(
         let (mut socket, _) = accepted?;
         let store = Arc::clone(&store);
         let traffic_callback = traffic_callback.clone();
+        let behavior_hooks = behavior_hooks.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 260];
             // Skeleton framing: this assumes each read yields exactly one complete MBAP frame.
@@ -82,11 +135,71 @@ async fn serve_listener(
                     continue;
                 }
                 let function_code = frame.pdu.first().copied().unwrap_or(0);
-                let response_pdu = {
+                let Ok(request_context) = RuleRequestContext::from_pdu(frame.unit_id, &frame.pdu)
+                else {
+                    break;
+                };
+                let response_plan = {
                     let Ok(mut store) = store.lock() else {
                         break;
                     };
-                    handle_pdu(&mut store, &frame.pdu)
+                    let decision = behavior_hooks
+                        .request
+                        .as_ref()
+                        .map(|hook| hook(&request_context, &mut store))
+                        .unwrap_or(TcpRequestDecision::Continue);
+                    match decision {
+                        TcpRequestDecision::Continue | TcpRequestDecision::Delay { .. } => {
+                            let response_pdu = handle_pdu(&mut store, &frame.pdu);
+                            if !is_exception_pdu(&response_pdu)
+                                && let Some(hook) = &behavior_hooks.response
+                            {
+                                hook(&request_context, &mut store, &response_pdu);
+                            }
+                            TcpResponsePlan::Write {
+                                response_pdu,
+                                delay_ms: match decision {
+                                    TcpRequestDecision::Delay { delay_ms } => Some(delay_ms),
+                                    _ => None,
+                                },
+                            }
+                        }
+                        TcpRequestDecision::ForceException { code } => TcpResponsePlan::Write {
+                            response_pdu: vec![function_code | 0x80, code],
+                            delay_ms: None,
+                        },
+                        TcpRequestDecision::NoResponse => {
+                            TcpResponsePlan::Skip("no response".into())
+                        }
+                        TcpRequestDecision::Disconnect => {
+                            TcpResponsePlan::Disconnect("tcp disconnect".into())
+                        }
+                    }
+                };
+                let TcpResponsePlan::Write {
+                    response_pdu,
+                    delay_ms,
+                } = response_plan
+                else {
+                    let (message, disconnect) = match response_plan {
+                        TcpResponsePlan::Skip(message) => (message, false),
+                        TcpResponsePlan::Disconnect(message) => (message, true),
+                        TcpResponsePlan::Write { .. } => unreachable!(),
+                    };
+                    if let Some(callback) = &traffic_callback {
+                        callback(TcpTrafficEvent {
+                            unit_id: frame.unit_id,
+                            function_code,
+                            request,
+                            response: Vec::new(),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            status: TcpTrafficStatus::Transport { message },
+                        });
+                    }
+                    if disconnect {
+                        break;
+                    }
+                    continue;
                 };
                 let length = (response_pdu.len() + 1) as u16;
                 let mut response = Vec::with_capacity(7 + response_pdu.len());
@@ -95,6 +208,9 @@ async fn serve_listener(
                 response.extend_from_slice(&length.to_be_bytes());
                 response.push(frame.unit_id);
                 response.extend_from_slice(&response_pdu);
+                if let Some(delay_ms) = delay_ms {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
                 if socket.write_all(&response).await.is_err() {
                     break;
                 }
@@ -113,17 +229,29 @@ async fn serve_listener(
     }
 }
 
+enum TcpResponsePlan {
+    Write {
+        response_pdu: Vec<u8>,
+        delay_ms: Option<u64>,
+    },
+    Skip(String),
+    Disconnect(String),
+}
+
 fn tcp_traffic_status(response_pdu: &[u8]) -> TcpTrafficStatus {
-    if response_pdu
-        .first()
-        .is_some_and(|function| function & 0x80 != 0)
-    {
+    if is_exception_pdu(response_pdu) {
         return TcpTrafficStatus::Exception {
             code: response_pdu.get(1).copied().unwrap_or(0),
         };
     }
 
     TcpTrafficStatus::Ok
+}
+
+fn is_exception_pdu(response_pdu: &[u8]) -> bool {
+    response_pdu
+        .first()
+        .is_some_and(|function| function & 0x80 != 0)
 }
 
 pub async fn probe_tcp_bind(bind: &str) -> Result<()> {
@@ -136,7 +264,10 @@ pub async fn probe_tcp_bind(bind: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TcpTrafficCallback, TcpTrafficStatus, serve_listener};
+    use super::{
+        TcpBehaviorHooks, TcpRequestDecision, TcpTrafficCallback, TcpTrafficStatus,
+        serve_listener_with_behavior,
+    };
     use modbus_core::registers::RegisterStore;
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
     use tokio::{
@@ -160,16 +291,38 @@ mod tests {
         response[..n].to_vec()
     }
 
+    async fn send_request_with_timeout(
+        addr: std::net::SocketAddr,
+        unit_id: u8,
+        pdu: &[u8],
+    ) -> Option<Vec<u8>> {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut request = Vec::with_capacity(7 + pdu.len());
+        request.extend_from_slice(&1u16.to_be_bytes());
+        request.extend_from_slice(&0u16.to_be_bytes());
+        request.extend_from_slice(&((pdu.len() + 1) as u16).to_be_bytes());
+        request.push(unit_id);
+        request.extend_from_slice(pdu);
+        stream.write_all(&request).await.unwrap();
+
+        let mut response = [0u8; 260];
+        match timeout(Duration::from_millis(100), stream.read(&mut response)).await {
+            Ok(Ok(n)) if n > 0 => Some(response[..n].to_vec()),
+            _ => None,
+        }
+    }
+
     #[tokio::test]
     async fn shares_register_store_across_connections() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve_listener(
+        let server = tokio::spawn(serve_listener_with_behavior(
             listener,
             1,
             Arc::new(Mutex::new(RegisterStore::new_full_range())),
             Arc::new(AtomicBool::new(false)),
             None,
+            TcpBehaviorHooks::default(),
         ));
 
         let write_response = send_request(addr, 1, &[0x06, 0x00, 0x02, 0x12, 0x34]).await;
@@ -195,12 +348,13 @@ mod tests {
     async fn ignores_other_unit_ids() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve_listener(
+        let server = tokio::spawn(serve_listener_with_behavior(
             listener,
             1,
             Arc::new(Mutex::new(RegisterStore::new_full_range())),
             Arc::new(AtomicBool::new(false)),
             None,
+            TcpBehaviorHooks::default(),
         ));
 
         let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -227,12 +381,13 @@ mod tests {
         let callback: TcpTrafficCallback = Arc::new(move |event| {
             events_for_callback.lock().unwrap().push(event);
         });
-        let server = tokio::spawn(serve_listener(
+        let server = tokio::spawn(serve_listener_with_behavior(
             listener,
             1,
             Arc::new(Mutex::new(RegisterStore::new_full_range())),
             Arc::new(AtomicBool::new(false)),
             Some(callback),
+            TcpBehaviorHooks::default(),
         ));
 
         let _ = send_request(addr, 1, &[0x03, 0x00, 0x00, 0x00, 0x01]).await;
@@ -245,6 +400,72 @@ mod tests {
         assert_eq!(&events[0].request[7..], &[0x03, 0x00, 0x00, 0x00, 0x01]);
         assert_eq!(&events[0].response[7..], &[0x03, 0x02, 0x00, 0x00]);
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fault_hook_can_force_exception_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_for_callback = Arc::clone(&events);
+        let callback: TcpTrafficCallback = Arc::new(move |event| {
+            events_for_callback.lock().unwrap().push(event);
+        });
+        let server = tokio::spawn(serve_listener_with_behavior(
+            listener,
+            1,
+            Arc::new(Mutex::new(RegisterStore::new_full_range())),
+            Arc::new(AtomicBool::new(false)),
+            Some(callback),
+            TcpBehaviorHooks {
+                request: Some(Arc::new(|_, _| TcpRequestDecision::ForceException {
+                    code: 2,
+                })),
+                response: None,
+            },
+        ));
+
+        let response = send_request(addr, 1, &[0x03, 0x00, 0x00, 0x00, 0x01]).await;
+
+        assert_eq!(&response[7..], &[0x83, 0x02]);
+        assert_eq!(
+            events.lock().unwrap()[0].status,
+            TcpTrafficStatus::Exception { code: 2 }
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fault_hook_can_drop_response_and_log_transport_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_for_callback = Arc::clone(&events);
+        let callback: TcpTrafficCallback = Arc::new(move |event| {
+            events_for_callback.lock().unwrap().push(event);
+        });
+        let server = tokio::spawn(serve_listener_with_behavior(
+            listener,
+            1,
+            Arc::new(Mutex::new(RegisterStore::new_full_range())),
+            Arc::new(AtomicBool::new(false)),
+            Some(callback),
+            TcpBehaviorHooks {
+                request: Some(Arc::new(|_, _| TcpRequestDecision::NoResponse)),
+                response: None,
+            },
+        ));
+
+        let response = send_request_with_timeout(addr, 1, &[0x03, 0x00, 0x00, 0x00, 0x01]).await;
+
+        assert!(response.is_none());
+        assert_eq!(
+            events.lock().unwrap()[0].status,
+            TcpTrafficStatus::Transport {
+                message: "no response".into()
+            }
+        );
         server.abort();
     }
 }
