@@ -1,3 +1,4 @@
+use crate::rules::SimulationRule;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -9,6 +10,8 @@ pub struct SlaveConfig {
     pub transport: TransportConfig,
     #[serde(default)]
     pub initial_values: InitialValues,
+    #[serde(default)]
+    pub rules: Vec<SimulationRule>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +64,7 @@ impl SlaveConfig {
                 port,
             },
             initial_values: InitialValues::default(),
+            rules: Vec::new(),
         }
     }
 
@@ -85,6 +89,7 @@ impl SlaveConfig {
                 stop_bits,
             },
             initial_values: InitialValues::default(),
+            rules: Vec::new(),
         }
     }
 }

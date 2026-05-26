@@ -1,5 +1,6 @@
 use crate::schema::{CURRENT_SCHEMA_VERSION, ProjectFile};
 use anyhow::{Context, Result, bail};
+use simulation_engine::rules::validate_rule;
 use std::io::{Read, Seek, Write};
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
@@ -27,6 +28,7 @@ fn validate_schema_version(schema_version: u32) -> Result<()> {
 
 pub fn write_project<W: Write + Seek>(writer: W, project: &ProjectFile) -> Result<()> {
     validate_schema_version(project.schema_version)?;
+    validate_project_rules(project)?;
 
     let mut zip = ZipWriter::new(writer);
     let file_options = package_options(FILE_PERMISSIONS);
@@ -54,7 +56,24 @@ pub fn read_project<R: Read + Seek>(reader: R) -> Result<ProjectFile> {
         .context("read project.json")?;
     let project: ProjectFile = serde_json::from_str(&json).context("parse project.json")?;
     validate_schema_version(project.schema_version)?;
+    validate_project_rules(&project)?;
     Ok(project)
+}
+
+fn validate_project_rules(project: &ProjectFile) -> Result<()> {
+    for (slave_index, slave) in project.slaves.iter().enumerate() {
+        for (rule_index, rule) in slave.rules.iter().enumerate() {
+            if let Err(err) = validate_rule(rule) {
+                bail!(
+                    "invalid rule in slave {slave_index} ({}) rule {rule_index} ({}): {err}",
+                    slave.name,
+                    rule.name
+                );
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -62,6 +81,7 @@ mod tests {
     use super::{read_project, write_project};
     use crate::schema::{CURRENT_SCHEMA_VERSION, ProjectFile};
     use simulation_engine::model::SlaveConfig;
+    use simulation_engine::rules::{AreaRange, DataArea, RuleAction, SimulationRule};
     use std::{
         fs::File,
         io::{Cursor, Write},
@@ -83,6 +103,81 @@ mod tests {
         assert_eq!(loaded.schema_version, 1);
         assert_eq!(loaded.slaves.len(), 1);
         assert_eq!(loaded.slaves[0].name, "Slave A");
+        assert!(loaded.slaves[0].rules.is_empty());
+    }
+
+    #[test]
+    fn roundtrips_slave_rules_in_mbsim_package() {
+        let mut project = ProjectFile::new("Rules bench");
+        let mut slave = SlaveConfig::tcp("Slave A", 1, 1502);
+        slave.rules.push(SimulationRule::mapping(
+            "Mirror HR to IR",
+            AreaRange::new(DataArea::HoldingRegisters, 10, 2),
+            AreaRange::new(DataArea::InputRegisters, 20, 2),
+            RuleAction::Copy,
+        ));
+        let expected_rule = slave.rules[0].clone();
+        project.slaves.push(slave);
+
+        let mut bytes = Cursor::new(Vec::new());
+        write_project(&mut bytes, &project).unwrap();
+        bytes.set_position(0);
+        let loaded = read_project(bytes).unwrap();
+
+        assert_eq!(loaded.slaves[0].rules, vec![expected_rule]);
+    }
+
+    #[test]
+    fn rejects_invalid_rule_on_write_with_slave_and_rule_context() {
+        let mut project = ProjectFile::new("Rules bench");
+        let mut slave = SlaveConfig::tcp("Slave A", 1, 1502);
+        slave.rules.push(SimulationRule::mapping(
+            "Bad mirror",
+            AreaRange::new(DataArea::HoldingRegisters, 10, 2),
+            AreaRange::new(DataArea::InputRegisters, 20, 1),
+            RuleAction::Copy,
+        ));
+        project.slaves.push(slave);
+
+        let err = write_project(Cursor::new(Vec::new()), &project).unwrap_err();
+        let message = err.to_string();
+
+        assert!(message.contains("slave 0"));
+        assert!(message.contains("Slave A"));
+        assert!(message.contains("rule 0"));
+        assert!(message.contains("Bad mirror"));
+        assert!(message.contains("source and target quantities must match for copy mapping"));
+    }
+
+    #[test]
+    fn rejects_invalid_rule_on_read_with_slave_and_rule_context() {
+        let mut project = ProjectFile::new("Rules bench");
+        let mut slave = SlaveConfig::tcp("Slave A", 1, 1502);
+        slave.rules.push(SimulationRule::mapping(
+            "Bad mirror",
+            AreaRange::new(DataArea::HoldingRegisters, 10, 2),
+            AreaRange::new(DataArea::InputRegisters, 20, 1),
+            RuleAction::Copy,
+        ));
+        project.slaves.push(slave);
+
+        let mut bytes = Cursor::new(Vec::new());
+        let mut zip = ZipWriter::new(&mut bytes);
+        zip.start_file("project.json", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&serde_json::to_vec(&project).unwrap())
+            .unwrap();
+        zip.finish().unwrap();
+        bytes.set_position(0);
+
+        let err = read_project(bytes).unwrap_err();
+        let message = err.to_string();
+
+        assert!(message.contains("slave 0"));
+        assert!(message.contains("Slave A"));
+        assert!(message.contains("rule 0"));
+        assert!(message.contains("Bad mirror"));
+        assert!(message.contains("source and target quantities must match for copy mapping"));
     }
 
     #[test]
@@ -169,5 +264,6 @@ mod tests {
         assert_eq!(project.slaves.len(), 1);
         assert_eq!(project.slaves[0].name, "Slave A");
         assert_eq!(project.slaves[0].unit_id, 1);
+        assert!(project.slaves[0].rules.is_empty());
     }
 }
