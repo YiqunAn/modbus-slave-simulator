@@ -144,10 +144,10 @@ pub enum RuleValidationError {
 }
 
 pub fn validate_rule(rule: &SimulationRule) -> Result<(), RuleValidationError> {
-    if let (RuleKind::Mapping { source, target }, RuleAction::Copy) = (&rule.kind, &rule.action) {
-        if source.quantity != target.quantity {
-            return Err(RuleValidationError::CopyMappingQuantityMismatch);
-        }
+    if let (RuleKind::Mapping { source, target }, RuleAction::Copy) = (&rule.kind, &rule.action)
+        && source.quantity != target.quantity
+    {
+        return Err(RuleValidationError::CopyMappingQuantityMismatch);
     }
 
     Ok(())

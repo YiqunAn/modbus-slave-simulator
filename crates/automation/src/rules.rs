@@ -510,10 +510,12 @@ mod tests {
 
     #[test]
     fn formula_evaluator_supports_arithmetic_helpers_and_comparisons() {
-        let mut context = FormulaContext::default();
-        context.source = 12.0;
-        context.target = 7.0;
-        context.index = 2.0;
+        let context = FormulaContext {
+            source: 12.0,
+            target: 7.0,
+            index: 2.0,
+            ..FormulaContext::default()
+        };
 
         assert_eq!(
             evaluate_formula("clamp(source * 10 + max(target, index), 0, 200)", &context).unwrap(),
@@ -521,8 +523,11 @@ mod tests {
         );
         assert_eq!(evaluate_formula("source >= target", &context).unwrap(), 1.0);
         assert_eq!(evaluate_formula("round(2.6)", &context).unwrap(), 3.0);
-        context.time_ms = 100.0;
-        context.write_value = 23.0;
+        let context = FormulaContext {
+            time_ms: 100.0,
+            write_value: 23.0,
+            ..context
+        };
         assert_eq!(
             evaluate_formula("timeMs + writeValue", &context).unwrap(),
             123.0
@@ -539,8 +544,10 @@ mod tests {
 
     #[test]
     fn formula_evaluator_can_use_deterministic_random() {
-        let mut context = FormulaContext::default();
-        context.random_seed = Some(4);
+        let context = FormulaContext {
+            random_seed: Some(4),
+            ..FormulaContext::default()
+        };
 
         let first = evaluate_formula("random(10, 20)", &context).unwrap();
         let second = evaluate_formula("random(10, 20)", &context).unwrap();
