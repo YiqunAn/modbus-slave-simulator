@@ -5,6 +5,7 @@ dist/
 target/
 src-tauri/target/
 src-tauri/gen/
+marketing/
 *.log
 *.tmp
 .env
