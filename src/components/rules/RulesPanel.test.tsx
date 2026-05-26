@@ -6,6 +6,7 @@ import { RuleEditor } from "./RuleEditor";
 import {
   editableRuleFromSummary,
   ruleLoadBelongsToSelectedSlave,
+  ruleMutationBelongsToSelectedSlave,
   rulePayloadFromDraft,
 } from "./RulesPanel";
 
@@ -85,6 +86,12 @@ describe("RulesPanel edit helpers", () => {
     expect(ruleLoadBelongsToSelectedSlave("slave-a", "slave-a")).toBe(true);
     expect(ruleLoadBelongsToSelectedSlave("slave-a", "slave-b")).toBe(false);
     expect(ruleLoadBelongsToSelectedSlave("slave-a", undefined)).toBe(false);
+  });
+
+  it("rejects stale rule mutations from a previously selected slave", () => {
+    expect(ruleMutationBelongsToSelectedSlave("slave-a", "slave-a")).toBe(true);
+    expect(ruleMutationBelongsToSelectedSlave("slave-a", "slave-b")).toBe(false);
+    expect(ruleMutationBelongsToSelectedSlave("slave-a", undefined)).toBe(false);
   });
 });
 

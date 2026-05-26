@@ -126,6 +126,27 @@ pub async fn run_tcp_slave_with_traffic_and_behavior(
     .await
 }
 
+pub async fn run_tcp_slave_with_listener_traffic_and_behavior(
+    listener: std::net::TcpListener,
+    unit_id: u8,
+    store: Arc<Mutex<RegisterStore>>,
+    stop: Arc<AtomicBool>,
+    traffic_callback: Option<TcpTrafficCallback>,
+    behavior_hooks: TcpBehaviorHooks,
+) -> Result<()> {
+    listener.set_nonblocking(true)?;
+    let listener = TcpListener::from_std(listener)?;
+    serve_listener_with_behavior(
+        listener,
+        unit_id,
+        store,
+        stop,
+        traffic_callback,
+        behavior_hooks,
+    )
+    .await
+}
+
 async fn serve_listener_with_behavior(
     listener: TcpListener,
     unit_id: u8,

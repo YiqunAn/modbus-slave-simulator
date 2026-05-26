@@ -69,6 +69,7 @@ export function RulesPanel({
 
   useEffect(() => {
     setDraft(undefined);
+    setIsSaving(false);
   }, [selectedSlaveId]);
 
   useEffect(() => {
@@ -90,15 +91,31 @@ export function RulesPanel({
     if (!selectedSlave) {
       return;
     }
+    const mutationSlaveId = selectedSlave.id;
 
     try {
-      const updated = await setRuleEnabled(selectedSlave.id, summary.id, enabled);
+      const updated = await setRuleEnabled(mutationSlaveId, summary.id, enabled);
+      if (
+        !ruleMutationBelongsToSelectedSlave(
+          mutationSlaveId,
+          selectedSlaveIdRef.current,
+        )
+      ) {
+        return;
+      }
       setRules((current) =>
         current.map((rule) => (rule.id === updated.id ? updated : rule)),
       );
       onStatus(labels.savedStatus(updated.name));
     } catch (error) {
-      onStatus(labels.saveFailed(String(error)));
+      if (
+        ruleMutationBelongsToSelectedSlave(
+          mutationSlaveId,
+          selectedSlaveIdRef.current,
+        )
+      ) {
+        onStatus(labels.saveFailed(String(error)));
+      }
     }
   };
 
@@ -106,16 +123,32 @@ export function RulesPanel({
     if (!selectedSlave) {
       return;
     }
+    const mutationSlaveId = selectedSlave.id;
 
     try {
-      await deleteRule(selectedSlave.id, summary.id);
+      await deleteRule(mutationSlaveId, summary.id);
+      if (
+        !ruleMutationBelongsToSelectedSlave(
+          mutationSlaveId,
+          selectedSlaveIdRef.current,
+        )
+      ) {
+        return;
+      }
       setRules((current) => current.filter((rule) => rule.id !== summary.id));
       if (draft?.id === summary.id) {
         setDraft(undefined);
       }
       onStatus(labels.deletedStatus(summary.name));
     } catch (error) {
-      onStatus(labels.deleteFailed(String(error)));
+      if (
+        ruleMutationBelongsToSelectedSlave(
+          mutationSlaveId,
+          selectedSlaveIdRef.current,
+        )
+      ) {
+        onStatus(labels.deleteFailed(String(error)));
+      }
     }
   };
 
@@ -123,11 +156,20 @@ export function RulesPanel({
     if (!selectedSlave || !draft) {
       return;
     }
+    const mutationSlaveId = selectedSlave.id;
 
     setIsSaving(true);
     try {
       const cleanedDraft = rulePayloadFromDraft(draft);
-      const summary = await upsertRule(selectedSlave.id, cleanedDraft);
+      const summary = await upsertRule(mutationSlaveId, cleanedDraft);
+      if (
+        !ruleMutationBelongsToSelectedSlave(
+          mutationSlaveId,
+          selectedSlaveIdRef.current,
+        )
+      ) {
+        return;
+      }
       setRules((current) => {
         const exists = current.some((rule) => rule.id === summary.id);
         return exists
@@ -136,11 +178,25 @@ export function RulesPanel({
       });
       setDraft(undefined);
       onStatus(labels.savedStatus(summary.name));
-      void refreshRules(selectedSlave.id);
+      void refreshRules(mutationSlaveId);
     } catch (error) {
-      onStatus(labels.saveFailed(String(error)));
+      if (
+        ruleMutationBelongsToSelectedSlave(
+          mutationSlaveId,
+          selectedSlaveIdRef.current,
+        )
+      ) {
+        onStatus(labels.saveFailed(String(error)));
+      }
     } finally {
-      setIsSaving(false);
+      if (
+        ruleMutationBelongsToSelectedSlave(
+          mutationSlaveId,
+          selectedSlaveIdRef.current,
+        )
+      ) {
+        setIsSaving(false);
+      }
     }
   };
 
@@ -269,6 +325,13 @@ export function editableRuleFromSummary(
 }
 
 export function ruleLoadBelongsToSelectedSlave(
+  requestedSlaveId: string,
+  currentSlaveId: string | undefined,
+) {
+  return requestedSlaveId === currentSlaveId;
+}
+
+export function ruleMutationBelongsToSelectedSlave(
   requestedSlaveId: string,
   currentSlaveId: string | undefined,
 ) {

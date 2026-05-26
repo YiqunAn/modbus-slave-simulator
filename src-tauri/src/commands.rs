@@ -40,7 +40,7 @@ use transport_serial::server::{
 };
 use transport_tcp::server::{
     TcpBehaviorHooks, TcpRequestContext, TcpRequestDecision, TcpTrafficCallback, TcpTrafficStatus,
-    run_tcp_slave_with_traffic_and_behavior,
+    run_tcp_slave_with_listener_traffic_and_behavior,
 };
 use uuid::Uuid;
 
@@ -367,7 +367,7 @@ fn apply_read_data_rules(
     request: &RuleRequestContext,
     store: &mut RegisterStore,
 ) {
-    if !matches!(request.function_code, 0x01..=0x04) {
+    if !matches!(request.function_code, 0x01..=0x04 | 0x17) {
         return;
     }
 
@@ -1158,6 +1158,10 @@ pub fn open_project(state: State<'_, AppState>, path: String) -> Result<ProjectI
 
 #[tauri::command]
 pub fn start_slave(state: State<'_, AppState>, id: String) -> Result<SlaveControlResult, String> {
+    start_slave_inner(state.inner(), id)
+}
+
+fn start_slave_inner(state: &AppState, id: String) -> Result<SlaveControlResult, String> {
     let slave_id = parse_slave_id(&id)?;
     let slave = {
         let runtime = state
@@ -1198,7 +1202,6 @@ pub fn start_slave(state: State<'_, AppState>, id: String) -> Result<SlaveContro
         .filter(|rule| rule.enabled)
         .cloned()
         .collect::<Vec<_>>();
-    apply_slave_start_rules_to_store(slave_id, &enabled_rules, Arc::clone(&slave.store))?;
 
     let (handle, message) = match &slave.config.transport {
         TransportConfig::Rtu {
@@ -1259,9 +1262,8 @@ pub fn start_slave(state: State<'_, AppState>, id: String) -> Result<SlaveContro
         }
         TransportConfig::Tcp { bind, port } => {
             let endpoint = format!("{bind}:{port}");
-            std::net::TcpListener::bind(&endpoint)
+            let listener = std::net::TcpListener::bind(&endpoint)
                 .map_err(|error| format!("failed to bind {endpoint}: {error}"))?;
-            let bind = endpoint.clone();
             let store = Arc::clone(&slave.store);
             let display_name = slave.config.name.clone();
             let behavior_hooks = tcp_behavior_hooks(enabled_rules.clone());
@@ -1292,14 +1294,16 @@ pub fn start_slave(state: State<'_, AppState>, id: String) -> Result<SlaveContro
                         eprintln!("TCP slave {slave_name} failed to create tokio runtime");
                         return;
                     };
-                    if let Err(error) = runtime.block_on(run_tcp_slave_with_traffic_and_behavior(
-                        &bind,
-                        unit_id,
-                        store,
-                        stop_for_thread,
-                        Some(traffic_callback),
-                        behavior_hooks,
-                    )) {
+                    if let Err(error) =
+                        runtime.block_on(run_tcp_slave_with_listener_traffic_and_behavior(
+                            listener,
+                            unit_id,
+                            store,
+                            stop_for_thread,
+                            Some(traffic_callback),
+                            behavior_hooks,
+                        ))
+                    {
                         eprintln!("TCP slave {slave_name} stopped with error: {error}");
                     }
                 })
@@ -1324,6 +1328,19 @@ pub fn start_slave(state: State<'_, AppState>, id: String) -> Result<SlaveContro
             status: "Running".into(),
             message: format!("{} is already running.", slave.config.name),
         });
+    }
+    if let Err(error) =
+        apply_slave_start_rules_to_store(slave_id, &enabled_rules, Arc::clone(&slave.store))
+    {
+        let running = state
+            .running_slaves
+            .lock()
+            .map_err(|_| "running slave lock poisoned".to_string())?
+            .remove(&slave_id);
+        if let Some(running) = running {
+            running.stop();
+        }
+        return Err(error);
     }
 
     Ok(SlaveControlResult {
@@ -1541,9 +1558,10 @@ mod tests {
         apply_interval_rules_for_slave, apply_read_data_rules, apply_slave_start_rules_to_store,
         apply_write_data_rules, import_rules_into_runtime, initial_values_from_store,
         insert_running_slave_or_stop, load_runtime_project, read_area_values,
-        read_holding_register_values, save_runtime_project, summarize_rule, summarize_slaves,
-        upsert_rule_in_runtime,
+        read_holding_register_values, save_runtime_project, start_slave_inner, summarize_rule,
+        summarize_slaves, upsert_rule_in_runtime,
     };
+    use crate::state::AppState;
     use modbus_core::types::DataArea;
     use simulation_engine::rule_engine::RuleRequestContext;
     use simulation_engine::rules::{
@@ -1841,6 +1859,37 @@ mod tests {
     }
 
     #[test]
+    fn tcp_start_probe_fails_before_slave_start_rules_mutate_store() {
+        let state = AppState::default();
+        let (_port_guard, occupied_port) = occupied_tcp_port();
+        let id = {
+            let mut runtime = state.runtime.lock().unwrap();
+            let id = runtime.add_slave(simulation_engine::model::SlaveConfig::tcp(
+                "TCP",
+                1,
+                occupied_port,
+            ));
+            let mut rule = sample_increment_rule();
+            rule.trigger = RuleTrigger::OnSlaveStart;
+            upsert_rule_in_runtime(&mut runtime, id, rule).unwrap();
+            id
+        };
+        let app_state = &state;
+        let err = start_slave_inner(app_state, id.to_string()).unwrap_err();
+        let value = {
+            let runtime = app_state.runtime.lock().unwrap();
+            runtime.slaves()[0]
+                .store
+                .lock()
+                .unwrap()
+                .read_register(DataArea::HoldingRegisters, 0)
+        };
+
+        assert!(err.contains("failed to bind"));
+        assert_eq!(value, Some(0));
+    }
+
+    #[test]
     fn read_value_rule_runs_before_transport_read_response() {
         let mut store = modbus_core::registers::RegisterStore::new_full_range();
         let mut rule = SimulationRule {
@@ -1882,6 +1931,38 @@ mod tests {
         apply_read_data_rules(&[rule], &request, &mut store);
 
         assert_eq!(store.read_register(DataArea::InputRegisters, 20), Some(123));
+    }
+
+    #[test]
+    fn read_write_multiple_registers_read_range_runs_read_rules() {
+        let mut store = modbus_core::registers::RegisterStore::new_full_range();
+        let mut rule = SimulationRule {
+            name: "prepare read half".into(),
+            trigger: RuleTrigger::OnRead,
+            action: RuleAction::Fixed { value: 90 },
+            matcher: RequestMatcher {
+                function_code: Some(0x17),
+                area: Some(DataArea::HoldingRegisters),
+                start: Some(0),
+                quantity: Some(1),
+                ..RequestMatcher::default()
+            },
+            ..sample_increment_rule()
+        };
+        rule.kind = RuleKind::Value {
+            target: AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+        };
+        let request = RuleRequestContext::from_pdu(
+            1,
+            &[
+                0x17, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0A, 0x00, 0x01, 0x02, 0x00, 0x4D,
+            ],
+        )
+        .unwrap();
+
+        apply_read_data_rules(&[rule], &request, &mut store);
+
+        assert_eq!(store.read_register(DataArea::HoldingRegisters, 0), Some(90));
     }
 
     #[test]
@@ -2045,6 +2126,12 @@ mod tests {
             }
             joined.store(true, Ordering::Relaxed);
         })
+    }
+
+    fn occupied_tcp_port() -> (std::net::TcpListener, u16) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
     }
 
     fn sample_increment_rule() -> SimulationRule {
