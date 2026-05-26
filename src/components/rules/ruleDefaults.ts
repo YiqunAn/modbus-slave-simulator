@@ -1,10 +1,8 @@
 import type {
   AreaRange,
-  DataAreaKey,
   FaultEffect,
   RuleAction,
   RuleKind,
-  RuleSummary,
   RuleTrigger,
   SimulationRule,
 } from "../../api/types";
@@ -128,34 +126,6 @@ export function createFaultEffect(effectType: FaultEffect["type"]): FaultEffect 
   }
 }
 
-export function ruleFromSummary(summary: RuleSummary): SimulationRule {
-  const target = parseSummaryRange(summary.target) ?? { ...defaultAreaRange };
-  const source = parseSummaryRange(summary.source) ?? { ...defaultAreaRange };
-
-  return normalizeRuleForKind(
-    {
-      id: summary.id,
-      name: summary.name,
-      enabled: summary.enabled,
-      kind:
-        summary.kind === "mapping"
-          ? { type: "mapping", source, target }
-          : summary.kind === "fault"
-            ? { type: "fault" }
-            : { type: "value", target },
-      trigger: parseSummaryTrigger(summary.trigger),
-      matcher: {},
-      action:
-        summary.kind === "fault"
-          ? { type: "fault", effect: { type: "noResponse" } }
-          : summary.kind === "mapping"
-            ? { type: "copy" }
-            : { type: "fixed", value: 0 },
-    },
-    summary.kind,
-  );
-}
-
 function getTargetRange(rule: SimulationRule): AreaRange {
   if (rule.kind.type === "fault") {
     return { ...defaultAreaRange };
@@ -174,46 +144,4 @@ function getSourceRange(rule: SimulationRule): AreaRange {
 
 function isFaultAction(action: RuleAction): action is Extract<RuleAction, { type: "fault" }> {
   return action.type === "fault";
-}
-
-function parseSummaryTrigger(trigger: string): RuleTrigger {
-  if (trigger.startsWith("intervalMs:")) {
-    return {
-      type: "intervalMs",
-      intervalMs: Number(trigger.split(":")[1]) || 1000,
-    };
-  }
-
-  if (
-    trigger === "onSlaveStart" ||
-    trigger === "onRead" ||
-    trigger === "onWrite" ||
-    trigger === "onRequest"
-  ) {
-    return { type: trigger };
-  }
-
-  return { type: "onRequest" };
-}
-
-function parseSummaryRange(summary: string | null): AreaRange | undefined {
-  const match = summary?.match(/^(CO|DI|IR|HR)\[(\d+)\.\.(\d+)\]$/);
-  if (!match) {
-    return undefined;
-  }
-
-  const areaByPrefix: Record<string, DataAreaKey> = {
-    CO: "coils",
-    DI: "discreteInputs",
-    IR: "inputRegisters",
-    HR: "holdingRegisters",
-  };
-  const start = Number(match[2]);
-  const end = Number(match[3]);
-
-  return {
-    area: areaByPrefix[match[1]],
-    start,
-    quantity: Math.max(1, end - start + 1),
-  };
 }

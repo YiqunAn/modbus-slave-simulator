@@ -25,7 +25,13 @@ type RuleEditorProps = {
   onSave: () => void;
 };
 
-const triggerTypes = ["intervalMs", "onRead", "onWrite", "onRequest"] as const;
+const triggerTypes = [
+  "onSlaveStart",
+  "intervalMs",
+  "onRead",
+  "onWrite",
+  "onRequest",
+] as const;
 const actionTypes = [
   "fixed",
   "randomInteger",

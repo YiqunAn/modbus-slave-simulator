@@ -1,0 +1,114 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import type { RuleSummary, SimulationRule } from "../../api/types";
+import { messages } from "../../i18n";
+import { RuleEditor } from "./RuleEditor";
+import { editableRuleFromSummary, rulePayloadFromDraft } from "./RulesPanel";
+
+const formulaRule: SimulationRule = {
+  id: "rule-formula",
+  name: "Formula HR",
+  enabled: true,
+  kind: {
+    type: "mapping",
+    source: { area: "holdingRegisters", start: 10, quantity: 2 },
+    target: { area: "inputRegisters", start: 20, quantity: 2 },
+  },
+  trigger: { type: "onRead" },
+  matcher: {
+    unitId: 7,
+    functionCode: 4,
+    area: "inputRegisters",
+    start: 20,
+    quantity: 2,
+  },
+  action: { type: "formula", expression: "source * 2 + timeMs" },
+};
+
+const faultRule: SimulationRule = {
+  id: "rule-fault",
+  name: "Delay reads",
+  enabled: true,
+  kind: { type: "fault" },
+  trigger: { type: "onRequest" },
+  matcher: {
+    unitId: 1,
+    functionCode: 3,
+    area: "holdingRegisters",
+    start: 0,
+    quantity: 1,
+  },
+  action: { type: "fault", effect: { type: "delay", delayMs: 750 } },
+};
+
+describe("RulesPanel edit helpers", () => {
+  it("edits the full backend rule and preserves matcher plus formula action in the save payload", () => {
+    const summary = ruleSummaryFor(formulaRule, "HR[10..11]", "IR[20..21]");
+
+    const draft = editableRuleFromSummary(summary);
+    const payload = rulePayloadFromDraft({ ...draft!, name: "  Formula HR  " });
+
+    expect(draft).toEqual(formulaRule);
+    expect(payload).toEqual({ ...formulaRule, name: "Formula HR" });
+    expect(payload.matcher).toEqual(formulaRule.matcher);
+    expect(payload.action).toEqual(formulaRule.action);
+  });
+
+  it("edits the full backend rule and preserves matcher plus fault effect in the save payload", () => {
+    const summary = ruleSummaryFor(faultRule, null, null);
+
+    const payload = rulePayloadFromDraft(editableRuleFromSummary(summary)!);
+
+    expect(payload.matcher).toEqual(faultRule.matcher);
+    expect(payload.action).toEqual(faultRule.action);
+  });
+
+  it("does not reconstruct persisted rules when the backend did not provide full rule data", () => {
+    const summaryWithoutRule: RuleSummary = {
+      id: formulaRule.id,
+      name: formulaRule.name,
+      enabled: formulaRule.enabled,
+      kind: "mapping",
+      trigger: "onRead",
+      source: "HR[10..11]",
+      target: "IR[20..21]",
+    };
+
+    expect(editableRuleFromSummary(summaryWithoutRule)).toBeUndefined();
+  });
+});
+
+describe("RuleEditor", () => {
+  it("offers onSlaveStart in the trigger selector", () => {
+    const markup = renderToStaticMarkup(
+      <RuleEditor
+        dataAreaLabels={messages.en.dataAreas}
+        isSaving={false}
+        labels={messages.en.rules}
+        rule={formulaRule}
+        onCancel={() => undefined}
+        onChange={() => undefined}
+        onSave={() => undefined}
+      />,
+    );
+
+    expect(markup).toContain('<option value="onSlaveStart">On start</option>');
+  });
+});
+
+function ruleSummaryFor(
+  rule: SimulationRule,
+  source: string | null,
+  target: string | null,
+): RuleSummary {
+  return {
+    id: rule.id,
+    name: rule.name,
+    enabled: rule.enabled,
+    kind: rule.kind.type,
+    trigger: rule.trigger.type,
+    source,
+    target,
+    rule,
+  };
+}

@@ -116,7 +116,7 @@ pub struct ProjectIoResult {
 
 pub type SimulationRuleInput = SimulationRule;
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SimulationRuleSummary {
     pub id: String,
@@ -126,6 +126,7 @@ pub struct SimulationRuleSummary {
     pub trigger: String,
     pub target: Option<String>,
     pub source: Option<String>,
+    pub rule: SimulationRule,
 }
 
 fn add_tcp_slave_to_runtime(
@@ -218,6 +219,7 @@ fn summarize_rule(rule: &SimulationRule) -> SimulationRuleSummary {
         trigger: format_rule_trigger(&rule.trigger),
         target,
         source,
+        rule: rule.clone(),
     }
 }
 
@@ -1488,11 +1490,13 @@ mod tests {
         apply_interval_rules_for_slave, apply_read_mapping_rules, apply_write_mapping_rules,
         import_rules_into_runtime, initial_values_from_store, insert_running_slave_or_stop,
         load_runtime_project, read_area_values, read_holding_register_values, save_runtime_project,
-        summarize_slaves, upsert_rule_in_runtime,
+        summarize_rule, summarize_slaves, upsert_rule_in_runtime,
     };
     use modbus_core::types::DataArea;
     use simulation_engine::rule_engine::RuleRequestContext;
-    use simulation_engine::rules::{AreaRange, RuleAction, RuleKind, RuleTrigger, SimulationRule};
+    use simulation_engine::rules::{
+        AreaRange, RequestMatcher, RuleAction, RuleKind, RuleTrigger, SimulationRule,
+    };
     use simulation_engine::runtime::SimulationRuntime;
     use std::{
         collections::{HashMap, HashSet},
@@ -1721,6 +1725,30 @@ mod tests {
         upsert_rule_in_runtime(&mut runtime, id, rule.clone()).unwrap();
 
         assert_eq!(runtime.slaves()[0].config.rules, vec![rule]);
+    }
+
+    #[test]
+    fn summarize_rule_includes_full_rule_data_for_lossless_editing() {
+        let rule = SimulationRule {
+            name: "Formula mirror".into(),
+            matcher: RequestMatcher {
+                unit_id: Some(7),
+                function_code: Some(4),
+                area: Some(DataArea::InputRegisters),
+                start: Some(20),
+                quantity: Some(2),
+            },
+            action: RuleAction::Formula {
+                expression: "source * 2 + timeMs".into(),
+            },
+            ..sample_increment_rule()
+        };
+
+        let summary = summarize_rule(&rule);
+
+        assert_eq!(summary.rule, rule);
+        assert_eq!(summary.kind, "value");
+        assert_eq!(summary.trigger, "intervalMs:100");
     }
 
     #[test]

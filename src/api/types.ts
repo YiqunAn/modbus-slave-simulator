@@ -171,6 +171,7 @@ export interface RuleSummary {
   trigger: string;
   target: string | null;
   source: string | null;
+  rule?: SimulationRule;
 }
 
 export interface DataValue {

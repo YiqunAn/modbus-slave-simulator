@@ -9,7 +9,7 @@ import {
 import type { RuleSummary, SimulationRule, SlaveSummary } from "../../api/types";
 import type { Messages } from "../../i18n";
 import { RuleEditor } from "./RuleEditor";
-import { createRuleDraft, ruleFromSummary } from "./ruleDefaults";
+import { createRuleDraft } from "./ruleDefaults";
 
 type RulesPanelProps = {
   dataAreaLabels: Messages["dataAreas"];
@@ -30,7 +30,6 @@ export function RulesPanel({
   const [draft, setDraft] = useState<SimulationRule>();
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
-  const [localRules, setLocalRules] = useState<Record<string, SimulationRule>>({});
   const canUseRules = Boolean(selectedSlave && isDesktopApiAvailable);
 
   const ruleCountLabel = useMemo(
@@ -64,7 +63,10 @@ export function RulesPanel({
   };
 
   const editRule = (summary: RuleSummary) => {
-    setDraft(localRules[summary.id] ?? ruleFromSummary(summary));
+    const editableRule = editableRuleFromSummary(summary);
+    if (editableRule) {
+      setDraft(editableRule);
+    }
   };
 
   const toggleRule = async (summary: RuleSummary, enabled: boolean) => {
@@ -77,12 +79,6 @@ export function RulesPanel({
       setRules((current) =>
         current.map((rule) => (rule.id === updated.id ? updated : rule)),
       );
-      setLocalRules((current) => ({
-        ...current,
-        [summary.id]: current[summary.id]
-          ? { ...current[summary.id], enabled }
-          : ruleFromSummary(updated),
-      }));
       onStatus(labels.savedStatus(updated.name));
     } catch (error) {
       onStatus(labels.saveFailed(String(error)));
@@ -97,11 +93,6 @@ export function RulesPanel({
     try {
       await deleteRule(selectedSlave.id, summary.id);
       setRules((current) => current.filter((rule) => rule.id !== summary.id));
-      setLocalRules((current) => {
-        const next = { ...current };
-        delete next[summary.id];
-        return next;
-      });
       if (draft?.id === summary.id) {
         setDraft(undefined);
       }
@@ -118,12 +109,8 @@ export function RulesPanel({
 
     setIsSaving(true);
     try {
-      const cleanedDraft = { ...draft, name: draft.name.trim() };
+      const cleanedDraft = rulePayloadFromDraft(draft);
       const summary = await upsertRule(selectedSlave.id, cleanedDraft);
-      setLocalRules((current) => ({
-        ...current,
-        [cleanedDraft.id]: cleanedDraft,
-      }));
       setRules((current) => {
         const exists = current.some((rule) => rule.id === summary.id);
         return exists
@@ -216,6 +203,7 @@ export function RulesPanel({
                       <div className="rule-row-actions">
                         <button
                           type="button"
+                          disabled={!rule.rule}
                           title={labels.edit}
                           aria-label={labels.edit}
                           onClick={() => editRule(rule)}
@@ -255,6 +243,16 @@ export function RulesPanel({
       </div>
     </div>
   );
+}
+
+export function editableRuleFromSummary(
+  summary: RuleSummary,
+): SimulationRule | undefined {
+  return summary.rule;
+}
+
+export function rulePayloadFromDraft(draft: SimulationRule): SimulationRule {
+  return { ...draft, name: draft.name.trim() };
 }
 
 function formatRuleSummary(rule: RuleSummary, labels: Messages["rules"]) {
