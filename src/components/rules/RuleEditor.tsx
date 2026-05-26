@@ -5,6 +5,7 @@ import type {
   RequestMatcher,
   RuleAction,
   RuleKind,
+  RuleTrigger,
   SimulationRule,
 } from "../../api/types";
 import type { Messages } from "../../i18n";
@@ -25,13 +26,14 @@ type RuleEditorProps = {
   onSave: () => void;
 };
 
-const triggerTypes = [
+const dataTriggerTypes = [
   "onSlaveStart",
   "intervalMs",
   "onRead",
   "onWrite",
   "onRequest",
 ] as const;
+const faultTriggerTypes = ["onRequest", "onRead", "onWrite"] as const;
 const actionTypes = [
   "fixed",
   "randomInteger",
@@ -59,6 +61,8 @@ export function RuleEditor({
   onChange,
   onSave,
 }: RuleEditorProps) {
+  const triggerTypes =
+    rule.kind.type === "fault" ? faultTriggerTypes : dataTriggerTypes;
   const update = (patch: Partial<SimulationRule>) =>
     onChange({ ...rule, ...patch });
   const updateKind = (kind: RuleKind["type"]) =>
@@ -135,7 +139,7 @@ export function RuleEditor({
             onChange={(event) =>
               update({
                 trigger: updateRuleTrigger(
-                  event.currentTarget.value as (typeof triggerTypes)[number],
+                  event.currentTarget.value as RuleTrigger["type"],
                   rule.trigger,
                 ),
               })

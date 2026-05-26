@@ -330,7 +330,39 @@ fn apply_interval_rules_to_store(
     Ok(())
 }
 
-fn apply_read_mapping_rules(
+fn apply_slave_start_rules_to_store(
+    slave_id: Uuid,
+    rules: &[SimulationRule],
+    store: Arc<std::sync::Mutex<RegisterStore>>,
+) -> Result<(), String> {
+    let mut store = store
+        .lock()
+        .map_err(|_| "register store lock poisoned".to_string())?;
+    for rule in rules.iter().filter(|rule| {
+        rule.enabled
+            && rule.trigger == RuleTrigger::OnSlaveStart
+            && !matches!(rule.kind, RuleKind::Fault)
+    }) {
+        if let Err(error) = apply_rule(&mut store, rule, scheduler_rule_context()) {
+            eprintln!(
+                "slave start rule {} ({}) failed for slave {slave_id}: {error}",
+                rule.name, rule.id
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn apply_request_data_rules(
+    rules: &[SimulationRule],
+    request: &RuleRequestContext,
+    store: &mut RegisterStore,
+) {
+    apply_data_rules_for_request(rules, RuleTrigger::OnRequest, request, store);
+}
+
+fn apply_read_data_rules(
     rules: &[SimulationRule],
     request: &RuleRequestContext,
     store: &mut RegisterStore,
@@ -339,10 +371,10 @@ fn apply_read_mapping_rules(
         return;
     }
 
-    apply_mapping_rules_for_request(rules, RuleTrigger::OnRead, request, store);
+    apply_data_rules_for_request(rules, RuleTrigger::OnRead, request, store);
 }
 
-fn apply_write_mapping_rules(
+fn apply_write_data_rules(
     rules: &[SimulationRule],
     request: &RuleRequestContext,
     response_pdu: &[u8],
@@ -359,10 +391,10 @@ fn apply_write_mapping_rules(
     }
 
     let write_request = write_mapping_request_context(request);
-    apply_mapping_rules_for_request(rules, RuleTrigger::OnWrite, &write_request, store);
+    apply_data_rules_for_request(rules, RuleTrigger::OnWrite, &write_request, store);
 }
 
-fn apply_mapping_rules_for_request(
+fn apply_data_rules_for_request(
     rules: &[SimulationRule],
     trigger: RuleTrigger,
     request: &RuleRequestContext,
@@ -371,19 +403,19 @@ fn apply_mapping_rules_for_request(
     for rule in rules.iter().filter(|rule| {
         rule.enabled
             && rule.trigger == trigger
-            && matches!(rule.kind, RuleKind::Mapping { .. })
-            && mapping_rule_matches_request(rule, &trigger, request)
+            && !matches!(rule.kind, RuleKind::Fault)
+            && data_rule_matches_request(rule, &trigger, request)
     }) {
         if let Err(error) = apply_rule(store, rule, request_rule_context(request)) {
             eprintln!(
-                "request mapping rule {} ({}) failed for unit {} function 0x{:02X}: {error}",
+                "request data rule {} ({}) failed for unit {} function 0x{:02X}: {error}",
                 rule.name, rule.id, request.unit_id, request.function_code
             );
         }
     }
 }
 
-fn mapping_rule_matches_request(
+fn data_rule_matches_request(
     rule: &SimulationRule,
     trigger: &RuleTrigger,
     request: &RuleRequestContext,
@@ -392,15 +424,31 @@ fn mapping_rule_matches_request(
         return matches_request(rule, request);
     }
 
-    let RuleKind::Mapping { source, target } = &rule.kind else {
-        return false;
-    };
-    let relevant_range = match trigger {
-        RuleTrigger::OnRead => target,
-        RuleTrigger::OnWrite => source,
-        _ => return false,
-    };
-    request_range_overlaps(relevant_range, request)
+    match &rule.kind {
+        RuleKind::Value { target } => data_range_matches_trigger(target, trigger, request),
+        RuleKind::Mapping { source, target } => {
+            let relevant_range = match trigger {
+                RuleTrigger::OnRead => target,
+                RuleTrigger::OnWrite => source,
+                RuleTrigger::OnRequest => return true,
+                _ => return false,
+            };
+            request_range_overlaps(relevant_range, request)
+        }
+        RuleKind::Fault => false,
+    }
+}
+
+fn data_range_matches_trigger(
+    range: &AreaRange,
+    trigger: &RuleTrigger,
+    request: &RuleRequestContext,
+) -> bool {
+    match trigger {
+        RuleTrigger::OnRead | RuleTrigger::OnWrite => request_range_overlaps(range, request),
+        RuleTrigger::OnRequest => true,
+        _ => false,
+    }
 }
 
 fn has_explicit_matcher(matcher: &RequestMatcher) -> bool {
@@ -474,12 +522,13 @@ fn tcp_behavior_hooks(rules: Vec<SimulationRule>) -> TcpBehaviorHooks {
             let Some(rule_request) = tcp_rule_request_context(request) else {
                 return TcpRequestDecision::Continue;
             };
-            apply_read_mapping_rules(&request_rules, &rule_request, store);
+            apply_request_data_rules(&request_rules, &rule_request, store);
+            apply_read_data_rules(&request_rules, &rule_request, store);
             tcp_request_decision(decide_fault_with_rule(&request_rules, &rule_request))
         })),
         response: Some(Arc::new(move |request, store, response_pdu| {
             if let Some(rule_request) = tcp_rule_request_context(request) {
-                apply_write_mapping_rules(&response_rules, &rule_request, response_pdu, store);
+                apply_write_data_rules(&response_rules, &rule_request, response_pdu, store);
             }
         })),
     }
@@ -493,12 +542,13 @@ fn rtu_behavior_hooks(rules: Vec<SimulationRule>) -> RtuBehaviorHooks {
             let Some(rule_request) = rtu_rule_request_context(request) else {
                 return RtuRequestDecision::Continue;
             };
-            apply_read_mapping_rules(&request_rules, &rule_request, store);
+            apply_request_data_rules(&request_rules, &rule_request, store);
+            apply_read_data_rules(&request_rules, &rule_request, store);
             rtu_request_decision(decide_fault_with_rule(&request_rules, &rule_request))
         })),
         response: Some(Arc::new(move |request, store, response_pdu| {
             if let Some(rule_request) = rtu_rule_request_context(request) {
-                apply_write_mapping_rules(&response_rules, &rule_request, response_pdu, store);
+                apply_write_data_rules(&response_rules, &rule_request, response_pdu, store);
             }
         })),
     }
@@ -1148,6 +1198,7 @@ pub fn start_slave(state: State<'_, AppState>, id: String) -> Result<SlaveContro
         .filter(|rule| rule.enabled)
         .cloned()
         .collect::<Vec<_>>();
+    apply_slave_start_rules_to_store(slave_id, &enabled_rules, Arc::clone(&slave.store))?;
 
     let (handle, message) = match &slave.config.transport {
         TransportConfig::Rtu {
@@ -1487,10 +1538,11 @@ pub fn test_rtu_port(port_name: String, baud_rate: u32) -> Result<String, String
 mod tests {
     use super::{
         RegisterValueSummary, add_rtu_slave_to_runtime, add_tcp_slave_to_runtime,
-        apply_interval_rules_for_slave, apply_read_mapping_rules, apply_write_mapping_rules,
-        import_rules_into_runtime, initial_values_from_store, insert_running_slave_or_stop,
-        load_runtime_project, read_area_values, read_holding_register_values, save_runtime_project,
-        summarize_rule, summarize_slaves, upsert_rule_in_runtime,
+        apply_interval_rules_for_slave, apply_read_data_rules, apply_slave_start_rules_to_store,
+        apply_write_data_rules, import_rules_into_runtime, initial_values_from_store,
+        insert_running_slave_or_stop, load_runtime_project, read_area_values,
+        read_holding_register_values, save_runtime_project, summarize_rule, summarize_slaves,
+        upsert_rule_in_runtime,
     };
     use modbus_core::types::DataArea;
     use simulation_engine::rule_engine::RuleRequestContext;
@@ -1768,6 +1820,53 @@ mod tests {
     }
 
     #[test]
+    fn slave_start_value_rule_runs_when_starting_transport() {
+        let mut runtime = SimulationRuntime::new();
+        let id = runtime.add_slave(simulation_engine::model::SlaveConfig::tcp("TCP", 1, 1502));
+        let mut rule = sample_increment_rule();
+        rule.trigger = RuleTrigger::OnSlaveStart;
+        upsert_rule_in_runtime(&mut runtime, id, rule).unwrap();
+        let store = Arc::clone(&runtime.slaves()[0].store);
+
+        apply_slave_start_rules_to_store(id, &runtime.slaves()[0].config.rules, store).unwrap();
+
+        assert_eq!(
+            runtime.slaves()[0]
+                .store
+                .lock()
+                .unwrap()
+                .read_register(DataArea::HoldingRegisters, 0),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn read_value_rule_runs_before_transport_read_response() {
+        let mut store = modbus_core::registers::RegisterStore::new_full_range();
+        let mut rule = SimulationRule {
+            name: "set before read".into(),
+            trigger: RuleTrigger::OnRead,
+            action: RuleAction::Fixed { value: 77 },
+            matcher: RequestMatcher {
+                function_code: Some(0x03),
+                area: Some(DataArea::HoldingRegisters),
+                start: Some(0),
+                quantity: Some(1),
+                ..RequestMatcher::default()
+            },
+            ..sample_increment_rule()
+        };
+        rule.kind = RuleKind::Value {
+            target: AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+        };
+        let request = RuleRequestContext::from_pdu(1, &[0x03, 0x00, 0x00, 0x00, 0x01]).unwrap();
+
+        apply_read_data_rules(&[rule], &request, &mut store);
+
+        assert_eq!(store.read_register(DataArea::HoldingRegisters, 0), Some(77));
+    }
+
+    #[test]
     fn read_mapping_rule_runs_before_transport_read_response() {
         let mut store = modbus_core::registers::RegisterStore::new_full_range();
         store.set_register(DataArea::HoldingRegisters, 10, 123);
@@ -1780,9 +1879,40 @@ mod tests {
         rule.trigger = RuleTrigger::OnRead;
         let request = RuleRequestContext::from_pdu(1, &[0x04, 0x00, 0x14, 0x00, 0x01]).unwrap();
 
-        apply_read_mapping_rules(&[rule], &request, &mut store);
+        apply_read_data_rules(&[rule], &request, &mut store);
 
         assert_eq!(store.read_register(DataArea::InputRegisters, 20), Some(123));
+    }
+
+    #[test]
+    fn write_value_rule_runs_after_successful_transport_write() {
+        let mut store = modbus_core::registers::RegisterStore::new_full_range();
+        let mut rule = SimulationRule {
+            name: "set after write".into(),
+            trigger: RuleTrigger::OnWrite,
+            action: RuleAction::Fixed { value: 88 },
+            matcher: RequestMatcher {
+                function_code: Some(0x06),
+                area: Some(DataArea::HoldingRegisters),
+                start: Some(0),
+                quantity: Some(1),
+                ..RequestMatcher::default()
+            },
+            ..sample_increment_rule()
+        };
+        rule.kind = RuleKind::Value {
+            target: AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+        };
+        let request = RuleRequestContext::from_pdu(1, &[0x06, 0x00, 0x00, 0x00, 0x01]).unwrap();
+
+        apply_write_data_rules(
+            &[rule],
+            &request,
+            &[0x06, 0x00, 0x00, 0x00, 0x01],
+            &mut store,
+        );
+
+        assert_eq!(store.read_register(DataArea::HoldingRegisters, 0), Some(88));
     }
 
     #[test]
@@ -1798,7 +1928,7 @@ mod tests {
         rule.trigger = RuleTrigger::OnWrite;
         let request = RuleRequestContext::from_pdu(1, &[0x06, 0x00, 0x0A, 0x01, 0x41]).unwrap();
 
-        apply_write_mapping_rules(
+        apply_write_data_rules(
             &[rule],
             &request,
             &[0x06, 0x00, 0x0A, 0x01, 0x41],
@@ -1827,7 +1957,7 @@ mod tests {
         )
         .unwrap();
 
-        apply_write_mapping_rules(&[rule], &request, &[0x17, 0x02, 0x00, 0x00], &mut store);
+        apply_write_data_rules(&[rule], &request, &[0x17, 0x02, 0x00, 0x00], &mut store);
 
         assert_eq!(store.read_register(DataArea::InputRegisters, 20), Some(77));
     }

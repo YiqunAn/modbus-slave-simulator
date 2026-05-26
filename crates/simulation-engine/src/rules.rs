@@ -149,6 +149,8 @@ pub enum RuleValidationError {
     AddressRangeOutOfBounds,
     #[error("fault rules cannot use interval triggers")]
     IntervalFaultUnsupported,
+    #[error("fault rules cannot use slave start triggers")]
+    SlaveStartFaultUnsupported,
 }
 
 pub fn validate_rule(rule: &SimulationRule) -> Result<(), RuleValidationError> {
@@ -181,6 +183,12 @@ pub fn validate_rule(rule: &SimulationRule) -> Result<(), RuleValidationError> {
         && (matches!(rule.kind, RuleKind::Fault) || matches!(rule.action, RuleAction::Fault { .. }))
     {
         return Err(RuleValidationError::IntervalFaultUnsupported);
+    }
+
+    if matches!(rule.trigger, RuleTrigger::OnSlaveStart)
+        && (matches!(rule.kind, RuleKind::Fault) || matches!(rule.action, RuleAction::Fault { .. }))
+    {
+        return Err(RuleValidationError::SlaveStartFaultUnsupported);
     }
 
     Ok(())
@@ -351,6 +359,27 @@ mod tests {
         };
 
         validate_rule(&rule).unwrap();
+    }
+
+    #[test]
+    fn rejects_slave_start_fault_rules() {
+        let rule = SimulationRule {
+            kind: RuleKind::Fault,
+            trigger: RuleTrigger::OnSlaveStart,
+            action: RuleAction::Fault {
+                effect: FaultEffect::NoResponse,
+            },
+            ..value_rule(
+                RuleTrigger::OnRequest,
+                AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+                RuleAction::Fixed { value: 1 },
+            )
+        };
+
+        assert_eq!(
+            validate_rule(&rule).unwrap_err().to_string(),
+            "fault rules cannot use slave start triggers"
+        );
     }
 
     #[test]

@@ -3,7 +3,11 @@ import { describe, expect, it } from "vitest";
 import type { RuleSummary, SimulationRule } from "../../api/types";
 import { messages } from "../../i18n";
 import { RuleEditor } from "./RuleEditor";
-import { editableRuleFromSummary, rulePayloadFromDraft } from "./RulesPanel";
+import {
+  editableRuleFromSummary,
+  ruleLoadBelongsToSelectedSlave,
+  rulePayloadFromDraft,
+} from "./RulesPanel";
 
 const formulaRule: SimulationRule = {
   id: "rule-formula",
@@ -76,6 +80,12 @@ describe("RulesPanel edit helpers", () => {
 
     expect(editableRuleFromSummary(summaryWithoutRule)).toBeUndefined();
   });
+
+  it("rejects stale rule load results from a previously selected slave", () => {
+    expect(ruleLoadBelongsToSelectedSlave("slave-a", "slave-a")).toBe(true);
+    expect(ruleLoadBelongsToSelectedSlave("slave-a", "slave-b")).toBe(false);
+    expect(ruleLoadBelongsToSelectedSlave("slave-a", undefined)).toBe(false);
+  });
 });
 
 describe("RuleEditor", () => {
@@ -93,6 +103,27 @@ describe("RuleEditor", () => {
     );
 
     expect(markup).toContain('<option value="onSlaveStart">On start</option>');
+  });
+
+  it("does not offer slave-start or interval triggers for fault rules", () => {
+    const markup = renderToStaticMarkup(
+      <RuleEditor
+        dataAreaLabels={messages.en.dataAreas}
+        isSaving={false}
+        labels={messages.en.rules}
+        rule={faultRule}
+        onCancel={() => undefined}
+        onChange={() => undefined}
+        onSave={() => undefined}
+      />,
+    );
+
+    expect(markup).not.toContain('<option value="onSlaveStart">');
+    expect(markup).not.toContain('<option value="intervalMs">');
+    expect(markup).toContain('<option value="onRequest"');
+    expect(markup).toContain(">On request</option>");
+    expect(markup).toContain('<option value="onRead">When read</option>');
+    expect(markup).toContain('<option value="onWrite">When written</option>');
   });
 });
 

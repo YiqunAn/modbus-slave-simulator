@@ -1,4 +1,6 @@
-use crate::rules::{AreaRange, FaultEffect, RequestMatcher, RuleAction, RuleKind, SimulationRule};
+use crate::rules::{
+    AreaRange, FaultEffect, RequestMatcher, RuleAction, RuleKind, RuleTrigger, SimulationRule,
+};
 use automation::rules::{FormulaContext, FormulaError, evaluate_formula};
 use modbus_core::{registers::RegisterStore, types::DataArea};
 use thiserror::Error;
@@ -80,6 +82,7 @@ pub fn decide_fault_with_rule(
         .iter()
         .filter(|rule| rule.enabled)
         .filter(|rule| matches!(rule.kind, RuleKind::Fault))
+        .filter(|rule| fault_trigger_matches_request(&rule.trigger, request))
         .filter(|rule| matches_request(rule, request))
         .find_map(|rule| match &rule.action {
             RuleAction::Fault { effect } => Some(FaultRuleDecision {
@@ -89,6 +92,23 @@ pub fn decide_fault_with_rule(
             }),
             _ => None,
         })
+}
+
+fn fault_trigger_matches_request(trigger: &RuleTrigger, request: &RuleRequestContext) -> bool {
+    match trigger {
+        RuleTrigger::OnRequest => true,
+        RuleTrigger::OnRead => is_read_function(request.function_code),
+        RuleTrigger::OnWrite => is_write_function(request.function_code),
+        RuleTrigger::OnSlaveStart | RuleTrigger::IntervalMs { .. } => false,
+    }
+}
+
+fn is_read_function(function_code: u8) -> bool {
+    matches!(function_code, 0x01 | 0x02 | 0x03 | 0x04 | 0x17)
+}
+
+fn is_write_function(function_code: u8) -> bool {
+    matches!(function_code, 0x05 | 0x06 | 0x0F | 0x10 | 0x16 | 0x17)
 }
 
 pub fn matches_request(rule: &SimulationRule, request: &RuleRequestContext) -> bool {
@@ -464,6 +484,42 @@ mod tests {
     fn non_matching_fault_rule_does_not_apply() {
         let rule = forced_exception_rule(0x04, 10, 2, 2);
         let request = RuleRequestContext::from_pdu(1, &[0x03, 0x00, 0x0A, 0x00, 0x01]).unwrap();
+
+        assert_eq!(decide_fault(&[rule], &request), None);
+    }
+
+    #[test]
+    fn fault_rules_respect_request_trigger_kind() {
+        let read_request =
+            RuleRequestContext::from_pdu(1, &[0x03, 0x00, 0x00, 0x00, 0x01]).unwrap();
+        let write_request =
+            RuleRequestContext::from_pdu(1, &[0x06, 0x00, 0x00, 0x00, 0x01]).unwrap();
+
+        let mut read_fault = forced_exception_rule(0x03, 0, 1, 2);
+        read_fault.matcher = RequestMatcher::default();
+        read_fault.trigger = RuleTrigger::OnRead;
+        assert_eq!(
+            decide_fault(&[read_fault.clone()], &read_request),
+            Some(FaultDecision::ForceException { code: 2 })
+        );
+        assert_eq!(decide_fault(&[read_fault], &write_request), None);
+
+        let mut write_fault = forced_exception_rule(0x06, 0, 1, 2);
+        write_fault.matcher = RequestMatcher::default();
+        write_fault.trigger = RuleTrigger::OnWrite;
+        assert_eq!(
+            decide_fault(&[write_fault.clone()], &write_request),
+            Some(FaultDecision::ForceException { code: 2 })
+        );
+        assert_eq!(decide_fault(&[write_fault], &read_request), None);
+    }
+
+    #[test]
+    fn slave_start_fault_rule_does_not_apply_to_requests() {
+        let mut rule = forced_exception_rule(0x03, 0, 1, 2);
+        rule.matcher = RequestMatcher::default();
+        rule.trigger = RuleTrigger::OnSlaveStart;
+        let request = RuleRequestContext::from_pdu(1, &[0x03, 0x00, 0x00, 0x00, 0x01]).unwrap();
 
         assert_eq!(decide_fault(&[rule], &request), None);
     }

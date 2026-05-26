@@ -63,8 +63,7 @@ export function normalizeRuleForKind(
   return {
     ...rule,
     kind: { type: "fault" },
-    trigger:
-      rule.trigger.type === "intervalMs" ? { type: "onRequest" } : rule.trigger,
+    trigger: isFaultTrigger(rule.trigger) ? rule.trigger : { type: "onRequest" },
     action: {
       type: "fault",
       effect: isFaultAction(rule.action)
@@ -72,6 +71,14 @@ export function normalizeRuleForKind(
         : { type: "noResponse" },
     },
   };
+}
+
+function isFaultTrigger(trigger: RuleTrigger): boolean {
+  return (
+    trigger.type === "onRequest" ||
+    trigger.type === "onRead" ||
+    trigger.type === "onWrite"
+  );
 }
 
 export function updateRuleTrigger(

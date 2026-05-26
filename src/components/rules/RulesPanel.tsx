@@ -1,5 +1,5 @@
 import { Pencil, Plus, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   deleteRule,
   listRules,
@@ -31,32 +31,49 @@ export function RulesPanel({
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const canUseRules = Boolean(selectedSlave && isDesktopApiAvailable);
+  const selectedSlaveId = selectedSlave?.id;
+  const selectedSlaveIdRef = useRef<string | undefined>(selectedSlaveId);
+
+  useEffect(() => {
+    selectedSlaveIdRef.current = selectedSlaveId;
+  }, [selectedSlaveId]);
 
   const ruleCountLabel = useMemo(
     () => labels.ruleCount(rules.length),
     [labels, rules.length],
   );
 
-  const refreshRules = useCallback(async () => {
-    if (!selectedSlave || !isDesktopApiAvailable) {
+  const refreshRules = useCallback(async (slaveId = selectedSlaveId) => {
+    if (!slaveId || !isDesktopApiAvailable) {
       setRules([]);
+      setIsLoading(false);
       return;
     }
 
     setIsLoading(true);
     try {
-      setRules(await listRules(selectedSlave.id));
+      const nextRules = await listRules(slaveId);
+      if (ruleLoadBelongsToSelectedSlave(slaveId, selectedSlaveIdRef.current)) {
+        setRules(nextRules);
+      }
     } catch (error) {
-      onStatus(labels.loadFailed(String(error)));
+      if (ruleLoadBelongsToSelectedSlave(slaveId, selectedSlaveIdRef.current)) {
+        onStatus(labels.loadFailed(String(error)));
+      }
     } finally {
-      setIsLoading(false);
+      if (ruleLoadBelongsToSelectedSlave(slaveId, selectedSlaveIdRef.current)) {
+        setIsLoading(false);
+      }
     }
-  }, [isDesktopApiAvailable, labels, onStatus, selectedSlave]);
+  }, [isDesktopApiAvailable, labels, onStatus, selectedSlaveId]);
 
   useEffect(() => {
     setDraft(undefined);
-    void refreshRules();
-  }, [refreshRules, selectedSlave?.id]);
+  }, [selectedSlaveId]);
+
+  useEffect(() => {
+    void refreshRules(selectedSlaveId);
+  }, [refreshRules, selectedSlaveId]);
 
   const createNewRule = () => {
     setDraft(createRuleDraft("value"));
@@ -119,7 +136,7 @@ export function RulesPanel({
       });
       setDraft(undefined);
       onStatus(labels.savedStatus(summary.name));
-      void refreshRules();
+      void refreshRules(selectedSlave.id);
     } catch (error) {
       onStatus(labels.saveFailed(String(error)));
     } finally {
@@ -249,6 +266,13 @@ export function editableRuleFromSummary(
   summary: RuleSummary,
 ): SimulationRule | undefined {
   return summary.rule;
+}
+
+export function ruleLoadBelongsToSelectedSlave(
+  requestedSlaveId: string,
+  currentSlaveId: string | undefined,
+) {
+  return requestedSlaveId === currentSlaveId;
 }
 
 export function rulePayloadFromDraft(draft: SimulationRule): SimulationRule {
