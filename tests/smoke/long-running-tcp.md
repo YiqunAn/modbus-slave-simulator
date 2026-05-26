@@ -11,19 +11,18 @@ Use this manual smoke test to check that a TCP slave remains usable during a 30 
    ```
 
 2. Create a TCP slave bound to `127.0.0.1:1502`.
-3. Set holding register `0` to `0x1234`.
-4. In the Rules workspace, create an interval rule that increments holding register `1` every `1000 ms`.
-5. Create a mapping rule: `InputRegister[20] = HoldingRegister[1]`.
+3. Set holding register `0` to `0`.
+4. In the Rules workspace, create an interval rule that increments holding register `0` every `1000 ms`.
+5. Create a formula mapping rule: `InputRegister[20] = HoldingRegister[0] * 10`.
 6. Export the rule set to JSON, import it into another stopped TCP slave, and confirm both rules appear.
-7. From a Modbus TCP client, read holding registers `0..1` and input register `20` at least once per second for 30 minutes or longer.
+7. From a Modbus TCP client, read holding register `0` and input register `20` at least once per second for 30 minutes or longer.
 8. During and after the run, confirm:
-   - holding register `0` stays stable and returns `0x1234`;
-   - holding register `1` changes over time;
-   - input register `20` follows holding register `1`;
+   - holding register `0` increments over time;
+   - input register `20` follows holding register `0 * 10`;
    - the traffic log continues updating and does not freeze;
    - process memory does not grow continuously;
    - exported rules JSON can be imported without validation errors;
-   - after saving and reopening the `.mbsim` project, the TCP configuration, holding register values, and rules are retained.
+   - after saving and reopening the `.mbsim` project, the TCP configuration, current values, and rules are retained.
 
 ## Fault Simulation Spot Check
 
