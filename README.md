@@ -16,8 +16,8 @@ and feature suggestions are very welcome.
 Modbus Slave Simulator is a desktop workbench for creating and running local
 Modbus slave devices while developing or testing Modbus masters.
 
-The app aims to cover the everyday workflow of tools such as Modbus Slave:
-configure a slave, run it over TCP or RTU, inspect traffic, edit data areas, and
+The app is designed around common Modbus slave simulation workflows: configure
+a simulated slave, run it over TCP or RTU, inspect traffic, edit data areas, and
 save the project so the setup can be reopened later.
 
 ### Current Capabilities
@@ -195,8 +195,8 @@ Modbus Slave Simulator 是一个基于 Tauri、React 和 Rust 的跨平台桌面
 Modbus 从站模拟器。它面向需要本地、可检查从站端点的工程师和开发者，
 用于开发、调试或测试 Modbus 主站软件。
 
-这个项目希望覆盖类似 Modbus Slave 的常用工作流：配置从站，通过 TCP 或
-RTU 运行，查看通讯，编辑数据区，并把项目保存下来供下次继续使用。
+这个项目面向常见的 Modbus 从站仿真工作流：配置模拟从站，通过 TCP 或 RTU
+运行，查看通讯，编辑数据区，并把项目保存下来供下次继续使用。
 
 ### 当前能力
 

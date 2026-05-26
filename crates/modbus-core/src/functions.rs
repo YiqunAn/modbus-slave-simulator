@@ -216,7 +216,7 @@ pub fn handle_pdu(store: &mut RegisterStore, pdu: &[u8]) -> Vec<u8> {
         Some(0x0F) => write_multiple_coils_pdu(store, pdu),
         Some(0x10) => write_multiple_registers_pdu(store, pdu),
         Some(0x11) => {
-            let server_id = b"Open Modbus Slave";
+            let server_id = b"Modbus Simulator";
             let mut response = Vec::with_capacity(server_id.len() + 3);
             response.push(0x11);
             response.push((server_id.len() + 1) as u8);
@@ -587,7 +587,7 @@ mod pdu_tests {
         let response = handle_pdu(&mut store, &[0x11]);
         assert_eq!(
             response,
-            [&[0x11, 0x12, 0xFF], "Open Modbus Slave".as_bytes(),].concat()
+            [&[0x11, 0x11, 0xFF], "Modbus Simulator".as_bytes()].concat()
         );
     }
 
