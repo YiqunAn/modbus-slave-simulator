@@ -1191,9 +1191,6 @@ fn start_slave_inner(state: &AppState, id: String) -> Result<SlaveControlResult,
     }
 
     let stop = Arc::new(AtomicBool::new(false));
-    let stop_for_thread = Arc::clone(&stop);
-    let stop_for_scheduler = Arc::clone(&stop);
-    let slave_name = slave.config.name.clone();
     let unit_id = slave.config.unit_id;
     let enabled_rules = slave
         .config
@@ -1203,7 +1200,9 @@ fn start_slave_inner(state: &AppState, id: String) -> Result<SlaveControlResult,
         .cloned()
         .collect::<Vec<_>>();
 
-    let (handle, message) = match &slave.config.transport {
+    type SpawnTransport =
+        Box<dyn FnOnce(Arc<AtomicBool>) -> Result<thread::JoinHandle<()>, String>>;
+    let (spawn_transport, message): (SpawnTransport, String) = match &slave.config.transport {
         TransportConfig::Rtu {
             port_name,
             baud_rate,
@@ -1225,6 +1224,7 @@ fn start_slave_inner(state: &AppState, id: String) -> Result<SlaveControlResult,
             let store = Arc::clone(&slave.store);
             let behavior_hooks = rtu_behavior_hooks(enabled_rules.clone());
             let display_name = slave.config.name.clone();
+            let slave_name = slave.config.name.clone();
             let traffic_callback: SerialTrafficCallback = Arc::new(move |event| {
                 let traffic_event = TrafficEvent {
                     id: Uuid::new_v4(),
@@ -1240,23 +1240,25 @@ fn start_slave_inner(state: &AppState, id: String) -> Result<SlaveControlResult,
                 record_traffic_event(&traffic_events, &traffic_log, traffic_event);
             });
             let thread_name = format!("rtu-slave-{slave_id}");
-            let handle = thread::Builder::new()
-                .name(thread_name)
-                .spawn(move || {
-                    if let Err(error) = run_rtu_slave_with_port_traffic_and_behavior(
-                        port,
-                        unit_id,
-                        store,
-                        stop_for_thread,
-                        Some(traffic_callback),
-                        behavior_hooks,
-                    ) {
-                        eprintln!("RTU slave {slave_name} stopped with error: {error}");
-                    }
-                })
-                .map_err(|error| error.to_string())?;
+            let spawn_transport: SpawnTransport = Box::new(move |stop_for_thread| {
+                thread::Builder::new()
+                    .name(thread_name)
+                    .spawn(move || {
+                        if let Err(error) = run_rtu_slave_with_port_traffic_and_behavior(
+                            port,
+                            unit_id,
+                            store,
+                            stop_for_thread,
+                            Some(traffic_callback),
+                            behavior_hooks,
+                        ) {
+                            eprintln!("RTU slave {slave_name} stopped with error: {error}");
+                        }
+                    })
+                    .map_err(|error| error.to_string())
+            });
             (
-                handle,
+                spawn_transport,
                 format!("{display_name} running on {}.", settings.port_name),
             )
         }
@@ -1269,6 +1271,7 @@ fn start_slave_inner(state: &AppState, id: String) -> Result<SlaveControlResult,
             let behavior_hooks = tcp_behavior_hooks(enabled_rules.clone());
             let traffic_events = Arc::clone(&state.traffic_events);
             let traffic_log = Arc::clone(&state.traffic_log);
+            let slave_name = slave.config.name.clone();
             let traffic_callback: TcpTrafficCallback = Arc::new(move |event| {
                 let traffic_event = TrafficEvent {
                     id: Uuid::new_v4(),
@@ -1284,34 +1287,43 @@ fn start_slave_inner(state: &AppState, id: String) -> Result<SlaveControlResult,
                 record_traffic_event(&traffic_events, &traffic_log, traffic_event);
             });
             let thread_name = format!("tcp-slave-{slave_id}");
-            let handle = thread::Builder::new()
-                .name(thread_name)
-                .spawn(move || {
-                    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    else {
-                        eprintln!("TCP slave {slave_name} failed to create tokio runtime");
-                        return;
-                    };
-                    if let Err(error) =
-                        runtime.block_on(run_tcp_slave_with_listener_traffic_and_behavior(
-                            listener,
-                            unit_id,
-                            store,
-                            stop_for_thread,
-                            Some(traffic_callback),
-                            behavior_hooks,
-                        ))
-                    {
-                        eprintln!("TCP slave {slave_name} stopped with error: {error}");
-                    }
-                })
-                .map_err(|error| error.to_string())?;
-            (handle, format!("{display_name} running on {endpoint}."))
+            let spawn_transport: SpawnTransport = Box::new(move |stop_for_thread| {
+                thread::Builder::new()
+                    .name(thread_name)
+                    .spawn(move || {
+                        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        else {
+                            eprintln!("TCP slave {slave_name} failed to create tokio runtime");
+                            return;
+                        };
+                        if let Err(error) =
+                            runtime.block_on(run_tcp_slave_with_listener_traffic_and_behavior(
+                                listener,
+                                unit_id,
+                                store,
+                                stop_for_thread,
+                                Some(traffic_callback),
+                                behavior_hooks,
+                            ))
+                        {
+                            eprintln!("TCP slave {slave_name} stopped with error: {error}");
+                        }
+                    })
+                    .map_err(|error| error.to_string())
+            });
+            (
+                spawn_transport,
+                format!("{display_name} running on {endpoint}."),
+            )
         }
     };
 
+    apply_slave_start_rules_to_store(slave_id, &enabled_rules, Arc::clone(&slave.store))?;
+
+    let stop_for_scheduler = Arc::clone(&stop);
+    let handle = spawn_transport(Arc::clone(&stop))?;
     let mut running_slave = crate::state::RunningSlave::new(stop, handle);
     let scheduler =
         match spawn_interval_scheduler(Arc::clone(&state.runtime), slave_id, stop_for_scheduler) {
@@ -1328,19 +1340,6 @@ fn start_slave_inner(state: &AppState, id: String) -> Result<SlaveControlResult,
             status: "Running".into(),
             message: format!("{} is already running.", slave.config.name),
         });
-    }
-    if let Err(error) =
-        apply_slave_start_rules_to_store(slave_id, &enabled_rules, Arc::clone(&slave.store))
-    {
-        let running = state
-            .running_slaves
-            .lock()
-            .map_err(|_| "running slave lock poisoned".to_string())?
-            .remove(&slave_id);
-        if let Some(running) = running {
-            running.stop();
-        }
-        return Err(error);
     }
 
     Ok(SlaveControlResult {
