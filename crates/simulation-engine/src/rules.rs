@@ -141,16 +141,61 @@ pub enum FaultEffect {
 pub enum RuleValidationError {
     #[error("source and target quantities must match for copy mapping")]
     CopyMappingQuantityMismatch,
+    #[error("random integer min must be less than or equal to max")]
+    InvalidRandomRange,
+    #[error("increment and decrement steps must be non-negative")]
+    NegativeStep,
+    #[error("address range exceeds data area bounds")]
+    AddressRangeOutOfBounds,
+    #[error("fault rules cannot use interval triggers")]
+    IntervalFaultUnsupported,
 }
 
 pub fn validate_rule(rule: &SimulationRule) -> Result<(), RuleValidationError> {
+    match &rule.kind {
+        RuleKind::Value { target } => validate_range(target)?,
+        RuleKind::Mapping { source, target } => {
+            validate_range(source)?;
+            validate_range(target)?;
+        }
+        RuleKind::Fault => {}
+    }
+
     if let (RuleKind::Mapping { source, target }, RuleAction::Copy) = (&rule.kind, &rule.action)
         && source.quantity != target.quantity
     {
         return Err(RuleValidationError::CopyMappingQuantityMismatch);
     }
 
+    match rule.action {
+        RuleAction::RandomInteger { min, max } if min > max => {
+            return Err(RuleValidationError::InvalidRandomRange);
+        }
+        RuleAction::Increment { step } | RuleAction::Decrement { step } if step < 0 => {
+            return Err(RuleValidationError::NegativeStep);
+        }
+        _ => {}
+    }
+
+    if matches!(rule.trigger, RuleTrigger::IntervalMs { .. })
+        && (matches!(rule.kind, RuleKind::Fault) || matches!(rule.action, RuleAction::Fault { .. }))
+    {
+        return Err(RuleValidationError::IntervalFaultUnsupported);
+    }
+
     Ok(())
+}
+
+fn validate_range(range: &AreaRange) -> Result<(), RuleValidationError> {
+    if range.quantity == 0 {
+        return Ok(());
+    }
+    let end = u32::from(range.start) + u32::from(range.quantity);
+    if end > 65_536 {
+        Err(RuleValidationError::AddressRangeOutOfBounds)
+    } else {
+        Ok(())
+    }
 }
 
 fn default_true() -> bool {
@@ -243,6 +288,72 @@ mod tests {
     }
 
     #[test]
+    fn validates_rules_that_would_fail_every_interval_tick() {
+        let invalid_random = value_rule(
+            RuleTrigger::IntervalMs { interval_ms: 100 },
+            AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+            RuleAction::RandomInteger { min: 20, max: 10 },
+        );
+        let negative_increment = value_rule(
+            RuleTrigger::IntervalMs { interval_ms: 100 },
+            AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+            RuleAction::Increment { step: -1 },
+        );
+        let out_of_bounds = value_rule(
+            RuleTrigger::IntervalMs { interval_ms: 100 },
+            AreaRange::new(DataArea::HoldingRegisters, u16::MAX, 2),
+            RuleAction::Fixed { value: 1 },
+        );
+        let interval_fault = SimulationRule {
+            kind: RuleKind::Fault,
+            trigger: RuleTrigger::IntervalMs { interval_ms: 100 },
+            action: RuleAction::Fault {
+                effect: FaultEffect::NoResponse,
+            },
+            ..value_rule(
+                RuleTrigger::OnRequest,
+                AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+                RuleAction::Fixed { value: 1 },
+            )
+        };
+
+        assert_eq!(
+            validate_rule(&invalid_random).unwrap_err().to_string(),
+            "random integer min must be less than or equal to max"
+        );
+        assert_eq!(
+            validate_rule(&negative_increment).unwrap_err().to_string(),
+            "increment and decrement steps must be non-negative"
+        );
+        assert_eq!(
+            validate_rule(&out_of_bounds).unwrap_err().to_string(),
+            "address range exceeds data area bounds"
+        );
+        assert_eq!(
+            validate_rule(&interval_fault).unwrap_err().to_string(),
+            "fault rules cannot use interval triggers"
+        );
+    }
+
+    #[test]
+    fn allows_non_interval_fault_rules_for_transport_hooks() {
+        let rule = SimulationRule {
+            kind: RuleKind::Fault,
+            trigger: RuleTrigger::OnRequest,
+            action: RuleAction::Fault {
+                effect: FaultEffect::ForceException { exception_code: 2 },
+            },
+            ..value_rule(
+                RuleTrigger::OnRequest,
+                AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+                RuleAction::Fixed { value: 1 },
+            )
+        };
+
+        validate_rule(&rule).unwrap();
+    }
+
+    #[test]
     fn default_slave_has_no_rules() {
         let config = SlaveConfig::tcp("TCP Slave", 1, 1502);
 
@@ -304,5 +415,19 @@ mod tests {
 
         assert_eq!(range.area, DataArea::DiscreteInputs);
         assert_eq!(matcher.area, Some(DataArea::InputRegisters));
+    }
+
+    fn value_rule(trigger: RuleTrigger, target: AreaRange, action: RuleAction) -> SimulationRule {
+        SimulationRule {
+            kind: RuleKind::Value { target },
+            trigger,
+            action,
+            ..SimulationRule::mapping(
+                "value",
+                AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+                target,
+                RuleAction::Copy,
+            )
+        }
     }
 }

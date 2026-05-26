@@ -218,6 +218,21 @@ mod tests {
         assert!(runtime.slaves()[0].config.rules.is_empty());
     }
 
+    #[test]
+    fn rejects_invalid_rule_upsert() {
+        let mut runtime = SimulationRuntime::new();
+        let id = runtime.add_slave(SlaveConfig::tcp("TCP", 1, 1502));
+        let invalid = SimulationRule {
+            action: RuleAction::Increment { step: -1 },
+            ..sample_increment_rule()
+        };
+
+        let err = runtime.upsert_rule(id, invalid).unwrap_err();
+
+        assert_eq!(err, "increment and decrement steps must be non-negative");
+        assert!(runtime.slaves()[0].config.rules.is_empty());
+    }
+
     fn sample_increment_rule() -> SimulationRule {
         SimulationRule {
             name: "Increment HR0".into(),

@@ -21,7 +21,7 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -249,6 +249,41 @@ fn upsert_rule_in_runtime(
         .map(|rule| summarize_rule(&rule))
 }
 
+fn import_rules_into_runtime(
+    runtime: &mut SimulationRuntime,
+    id: Uuid,
+    rules: Vec<SimulationRule>,
+) -> Result<Vec<SimulationRuleSummary>, String> {
+    validate_imported_rules(&rules)?;
+    if runtime.get_slave(id).is_none() {
+        return Err(format!("slave {id} not found"));
+    }
+
+    let mut summaries = Vec::with_capacity(rules.len());
+    for rule in rules {
+        summaries.push(upsert_rule_in_runtime(runtime, id, rule)?);
+    }
+
+    Ok(summaries)
+}
+
+fn validate_imported_rules(rules: &[SimulationRule]) -> Result<(), String> {
+    let mut ids = HashSet::with_capacity(rules.len());
+    for rule in rules {
+        if !ids.insert(rule.id) {
+            return Err(format!(
+                "duplicate rule id {} in imported rules ({})",
+                rule.id, rule.name
+            ));
+        }
+        validate_rule(rule).map_err(|error| {
+            format!("invalid imported rule {} ({}): {error}", rule.name, rule.id)
+        })?;
+    }
+
+    Ok(())
+}
+
 fn apply_interval_rules_for_slave(runtime: &SimulationRuntime, id: Uuid) -> Result<(), String> {
     let slave = runtime
         .get_slave(id)
@@ -314,6 +349,29 @@ fn spawn_interval_scheduler(
         .name(format!("rule-scheduler-{slave_id}"))
         .spawn(move || run_interval_scheduler(runtime, slave_id, stop))
         .map_err(|error| error.to_string())
+}
+
+fn insert_running_slave_or_stop(
+    running_slaves: &Mutex<HashMap<Uuid, crate::state::RunningSlave>>,
+    slave_id: Uuid,
+    running_slave: crate::state::RunningSlave,
+) -> Result<bool, String> {
+    let mut running = match running_slaves.lock() {
+        Ok(running) => running,
+        Err(_) => {
+            running_slave.stop();
+            return Err("running slave lock poisoned".to_string());
+        }
+    };
+
+    if running.contains_key(&slave_id) {
+        drop(running);
+        running_slave.stop();
+        return Ok(false);
+    }
+
+    running.insert(slave_id, running_slave);
+    Ok(true)
 }
 
 fn run_interval_scheduler(
@@ -773,20 +831,11 @@ pub fn import_rules(
     let json = fs::read_to_string(&path).map_err(|error| error.to_string())?;
     let rules: Vec<SimulationRule> =
         serde_json::from_str(&json).map_err(|error| error.to_string())?;
-    for rule in &rules {
-        validate_rule(rule).map_err(|error| error.to_string())?;
-    }
-
     let mut runtime = state
         .runtime
         .lock()
         .map_err(|_| "runtime lock poisoned".to_string())?;
-    let mut summaries = Vec::with_capacity(rules.len());
-    for rule in rules {
-        summaries.push(upsert_rule_in_runtime(&mut runtime, slave_id, rule)?);
-    }
-
-    Ok(summaries)
+    import_rules_into_runtime(&mut runtime, slave_id, rules)
 }
 
 #[tauri::command]
@@ -836,16 +885,18 @@ pub fn start_slave(state: State<'_, AppState>, id: String) -> Result<SlaveContro
             .ok_or_else(|| format!("slave {id} not found"))?
     };
 
-    let mut running = state
-        .running_slaves
-        .lock()
-        .map_err(|_| "running slave lock poisoned".to_string())?;
-    if running.contains_key(&slave_id) {
-        return Ok(SlaveControlResult {
-            id,
-            status: "Running".into(),
-            message: format!("{} is already running.", slave.config.name),
-        });
+    {
+        let running = state
+            .running_slaves
+            .lock()
+            .map_err(|_| "running slave lock poisoned".to_string())?;
+        if running.contains_key(&slave_id) {
+            return Ok(SlaveControlResult {
+                id,
+                status: "Running".into(),
+                message: format!("{} is already running.", slave.config.name),
+            });
+        }
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -960,9 +1011,21 @@ pub fn start_slave(state: State<'_, AppState>, id: String) -> Result<SlaveContro
 
     let mut running_slave = crate::state::RunningSlave::new(stop, handle);
     let scheduler =
-        spawn_interval_scheduler(Arc::clone(&state.runtime), slave_id, stop_for_scheduler)?;
+        match spawn_interval_scheduler(Arc::clone(&state.runtime), slave_id, stop_for_scheduler) {
+            Ok(scheduler) => scheduler,
+            Err(error) => {
+                running_slave.stop();
+                return Err(error);
+            }
+        };
     running_slave.add_handle(scheduler);
-    running.insert(slave_id, running_slave);
+    if !insert_running_slave_or_stop(&state.running_slaves, slave_id, running_slave)? {
+        return Ok(SlaveControlResult {
+            id,
+            status: "Running".into(),
+            message: format!("{} is already running.", slave.config.name),
+        });
+    }
 
     Ok(SlaveControlResult {
         id,
@@ -1176,14 +1239,25 @@ pub fn test_rtu_port(port_name: String, baud_rate: u32) -> Result<String, String
 mod tests {
     use super::{
         RegisterValueSummary, add_rtu_slave_to_runtime, add_tcp_slave_to_runtime,
-        apply_interval_rules_for_slave, initial_values_from_store, load_runtime_project,
-        read_area_values, read_holding_register_values, save_runtime_project, summarize_slaves,
+        apply_interval_rules_for_slave, import_rules_into_runtime, initial_values_from_store,
+        insert_running_slave_or_stop, load_runtime_project, read_area_values,
+        read_holding_register_values, save_runtime_project, summarize_slaves,
         upsert_rule_in_runtime,
     };
     use modbus_core::types::DataArea;
     use simulation_engine::rules::{AreaRange, RuleAction, RuleKind, RuleTrigger, SimulationRule};
     use simulation_engine::runtime::SimulationRuntime;
-    use std::{collections::HashSet, fs, path::PathBuf};
+    use std::{
+        collections::{HashMap, HashSet},
+        fs,
+        path::PathBuf,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+        time::Duration,
+    };
     use uuid::Uuid;
 
     #[test]
@@ -1416,6 +1490,79 @@ mod tests {
             .unwrap()
             .read_register(DataArea::HoldingRegisters, 0);
         assert_eq!(value, Some(1));
+    }
+
+    #[test]
+    fn import_rejects_duplicate_rule_ids_before_mutating_runtime() {
+        let mut runtime = SimulationRuntime::new();
+        let id = runtime.add_slave(simulation_engine::model::SlaveConfig::tcp("TCP", 1, 1502));
+        let existing = sample_increment_rule();
+        upsert_rule_in_runtime(&mut runtime, id, existing.clone()).unwrap();
+        let mut duplicate = sample_increment_rule();
+        duplicate.id = existing.id;
+        duplicate.name = "Duplicate increment".into();
+
+        let err = import_rules_into_runtime(&mut runtime, id, vec![existing.clone(), duplicate])
+            .unwrap_err();
+
+        assert!(err.contains(&existing.id.to_string()));
+        assert!(err.contains("Duplicate increment"));
+        assert_eq!(runtime.slaves()[0].config.rules, vec![existing]);
+    }
+
+    #[test]
+    fn import_rejects_invalid_rules_before_mutating_runtime() {
+        let mut runtime = SimulationRuntime::new();
+        let id = runtime.add_slave(simulation_engine::model::SlaveConfig::tcp("TCP", 1, 1502));
+        let existing = sample_increment_rule();
+        upsert_rule_in_runtime(&mut runtime, id, existing.clone()).unwrap();
+        let invalid = SimulationRule {
+            name: "Bad increment".into(),
+            action: RuleAction::Increment { step: -1 },
+            ..sample_increment_rule()
+        };
+
+        let err = import_rules_into_runtime(&mut runtime, id, vec![invalid]).unwrap_err();
+
+        assert!(err.contains("Bad increment"));
+        assert!(err.contains("increment and decrement steps must be non-negative"));
+        assert_eq!(runtime.slaves()[0].config.rules, vec![existing]);
+    }
+
+    #[test]
+    fn insert_running_slave_stops_new_resources_when_slave_already_running() {
+        let slave_id = Uuid::new_v4();
+        let running = Mutex::new(HashMap::new());
+        let existing_stop = Arc::new(AtomicBool::new(false));
+        let existing_handle =
+            spawn_stop_observer(Arc::clone(&existing_stop), Arc::new(AtomicBool::new(false)));
+        running.lock().unwrap().insert(
+            slave_id,
+            crate::state::RunningSlave::new(existing_stop, existing_handle),
+        );
+        let new_stop = Arc::new(AtomicBool::new(false));
+        let new_joined = Arc::new(AtomicBool::new(false));
+        let new_handle = spawn_stop_observer(Arc::clone(&new_stop), Arc::clone(&new_joined));
+        let new_running = crate::state::RunningSlave::new(new_stop, new_handle);
+
+        let inserted = insert_running_slave_or_stop(&running, slave_id, new_running).unwrap();
+
+        assert!(!inserted);
+        assert!(new_joined.load(Ordering::Relaxed));
+        let existing = running.lock().unwrap().remove(&slave_id).unwrap();
+        existing.stop();
+    }
+
+    fn spawn_stop_observer(
+        stop: Arc<AtomicBool>,
+        joined: Arc<AtomicBool>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            joined.store(true, Ordering::Relaxed);
+        })
     }
 
     fn sample_increment_rule() -> SimulationRule {
