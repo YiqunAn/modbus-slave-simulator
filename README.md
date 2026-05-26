@@ -4,7 +4,10 @@ An Apache-2.0, cross-platform desktop Modbus slave simulator built with Tauri,
 React, and Rust.
 
 Status: open-source preview. The project is useful for local testing and early
-feedback, but it is not yet presented as production-stable software.
+feedback, but it has not gone through full protocol conformance, hardware,
+long-running, or cross-platform validation. It is not presented as
+production-stable software yet, and feedback, bug reports, compatibility notes,
+and feature suggestions are very welcome.
 
 ## English
 
@@ -151,6 +154,11 @@ pnpm tauri build --bundles nsis
 
 ### Known Limitations
 
+- The project has not been fully tested against all Modbus devices, function
+  combinations, serial drivers, operating systems, or long-running polling
+  workloads.
+- Please do not rely on this preview release for safety-critical or production
+  control systems without your own validation.
 - TCP framing is still simple and assumes each socket read contains one complete
   MBAP frame.
 - The UI focuses on the core workbench and does not yet expose every advanced
@@ -159,6 +167,12 @@ pnpm tauri build --bundles nsis
   and available hardware.
 - Long-running validation across Windows, macOS, and Linux is still in
   progress.
+
+### Feedback
+
+Please open GitHub issues for bugs, device compatibility results, protocol edge
+cases, UI problems, and feature requests. Real-world master/slave traces are
+especially helpful when reporting communication problems.
 
 ### Roadmap
 
@@ -170,6 +184,10 @@ pnpm tauri build --bundles nsis
   release.
 
 ## 中文
+
+状态：开源预览版。这个项目适合本地测试和早期反馈，但还没有经过完整的协议一致性、
+硬件、长时间运行和跨平台验证。目前不把它标称为生产稳定版。非常欢迎通过 GitHub
+Issues 提交 bug、设备兼容性反馈、协议边界情况和功能建议。
 
 ### 项目定位
 
