@@ -27,12 +27,15 @@ import { RegisterGrid, type RegisterGridRow } from "../registers/RegisterGrid";
 import { RegisterInspector } from "../registers/RegisterInspector";
 import { TrafficLog, type TrafficRow } from "../logs/TrafficLog";
 import { NewSlaveDialog, type NewSlaveForm } from "./NewSlaveDialog";
+import { RulesPanel } from "../rules/RulesPanel";
 import { Sidebar } from "./Sidebar";
 import { Toolbar } from "./Toolbar";
 
 type UiSlave = SlaveSummary & {
   status: "Stopped" | "Running";
 };
+
+type WorkspaceView = "registers" | "rules";
 
 const defaultForm: NewSlaveForm = {
   protocol: "tcp",
@@ -100,6 +103,8 @@ export function Workbench() {
   const [statusText, setStatusText] = useState(
     () => messages[detectInitialLanguage()].statusMessages.ready,
   );
+  const [workspaceView, setWorkspaceView] =
+    useState<WorkspaceView>("registers");
   const [trafficLogPath, setTrafficLogPath] = useState<string>();
   const [trafficRows, setTrafficRows] = useState<TrafficRow[]>([]);
   const [registerRows, setRegisterRows] = useState<RegisterGridRow[]>();
@@ -538,7 +543,14 @@ export function Workbench() {
           slaves={slaves}
           onSelect={setSelectedId}
         />
-        <section className="main-pane" aria-label={t.workbench.registerWorkspace}>
+        <section
+          className="main-pane"
+          aria-label={
+            workspaceView === "rules"
+              ? t.workbench.rulesWorkspace
+              : t.workbench.registerWorkspace
+          }
+        >
           <div className="tab-bar">
             <div className="tab-strip" role="tablist" aria-label={t.workbench.openSlaves}>
               {selectedSlave ? (
@@ -565,45 +577,83 @@ export function Workbench() {
               +
             </button>
           </div>
-          <div
-            className="data-area-tabs"
-            role="tablist"
-            aria-label={t.workbench.dataAreas}
-          >
-            {dataAreaKeys.map((area) => (
+          <div className="workspace-control-row">
+            <div
+              className="workspace-switch"
+              role="tablist"
+              aria-label={t.workbench.workspaceView}
+            >
               <button
                 type="button"
-                className={area === activeArea ? "active" : ""}
+                className={workspaceView === "registers" ? "active" : ""}
                 role="tab"
-                aria-selected={area === activeArea}
-                key={area}
-                onClick={() => setActiveArea(area)}
+                aria-selected={workspaceView === "registers"}
+                onClick={() => setWorkspaceView("registers")}
               >
-                {t.dataAreas[area]}
+                {t.workbench.registersView}
               </button>
-            ))}
-          </div>
-          <div
-            className="register-panel"
-            role="tabpanel"
-            id="slave-1-panel"
-            aria-labelledby="slave-1-tab"
-          >
-            {selectedSlave ? (
-              <RegisterGrid
-                area={activeArea}
-                labels={t.registerGrid}
-                rows={registerRows ?? []}
-                onValueChange={(address, value) =>
-                  void handleDataValueChange(address, value)
-                }
-              />
-            ) : (
-              <div className="empty-workspace">
-                {t.workbench.emptyWorkspace}
+              <button
+                type="button"
+                className={workspaceView === "rules" ? "active" : ""}
+                role="tab"
+                aria-selected={workspaceView === "rules"}
+                onClick={() => setWorkspaceView("rules")}
+              >
+                {t.workbench.rulesView}
+              </button>
+            </div>
+            {workspaceView === "registers" ? (
+              <div
+                className="data-area-tabs"
+                role="tablist"
+                aria-label={t.workbench.dataAreas}
+              >
+                {dataAreaKeys.map((area) => (
+                  <button
+                    type="button"
+                    className={area === activeArea ? "active" : ""}
+                    role="tab"
+                    aria-selected={area === activeArea}
+                    key={area}
+                    onClick={() => setActiveArea(area)}
+                  >
+                    {t.dataAreas[area]}
+                  </button>
+                ))}
               </div>
-            )}
+            ) : null}
           </div>
+          {workspaceView === "registers" ? (
+            <div
+              className="register-panel"
+              role="tabpanel"
+              id="slave-1-panel"
+              aria-labelledby="slave-1-tab"
+            >
+              {selectedSlave ? (
+                <RegisterGrid
+                  area={activeArea}
+                  labels={t.registerGrid}
+                  rows={registerRows ?? []}
+                  onValueChange={(address, value) =>
+                    void handleDataValueChange(address, value)
+                  }
+                />
+              ) : (
+                <div className="empty-workspace">
+                  {t.workbench.emptyWorkspace}
+                </div>
+              )}
+            </div>
+          ) : (
+            <RulesPanel
+              dataAreaLabels={t.dataAreas}
+              isDesktopApiAvailable={isDesktopApiAvailable}
+              labels={t.rules}
+              selectedSlave={selectedSlave}
+              onStatus={setStatusText}
+            />
+          )}
         </section>
         <RegisterInspector labels={t.inspector} />
       </div>

@@ -75,6 +75,21 @@ describe("Workbench accessibility", () => {
     expect(markup).toContain("中文");
   });
 
+  it("starts on registers and exposes a compact rules workspace switch", () => {
+    const markup = renderToStaticMarkup(<Workbench />);
+
+    expect(markup).toContain(
+      `aria-label="${activeMessages.workbench.workspaceView}"`,
+    );
+    expect(markup).toContain(
+      `aria-selected="true">${activeMessages.workbench.registersView}</button>`,
+    );
+    expect(markup).toContain(
+      `aria-selected="false">${activeMessages.workbench.rulesView}</button>`,
+    );
+    expect(markup).toContain(activeMessages.workbench.emptyWorkspace);
+  });
+
   it("renders editable controls for bit and register data areas", () => {
     const coilMarkup = renderToStaticMarkup(
       <RegisterGrid

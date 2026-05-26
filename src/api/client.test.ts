@@ -6,6 +6,7 @@ import {
   getTrafficLogInfo,
   getSlaveCount,
   listTrafficEvents,
+  listRules,
   listSerialPorts,
   listSlaves,
   openProject,
@@ -14,7 +15,10 @@ import {
   saveProject,
   startSlave,
   stopSlave,
+  setRuleEnabled,
   testRtuPort,
+  upsertRule,
+  deleteRule,
   writeDataValue,
 } from "./client";
 
@@ -242,6 +246,61 @@ describe("api client", () => {
     });
     expect(invokeMock).toHaveBeenNthCalledWith(2, "open_project", {
       path: "E:\\bench\\pump.mbsim",
+    });
+  });
+
+  it("manages simulation rules through Tauri commands", async () => {
+    const rule = {
+      id: "rule-1",
+      name: "Mirror HR",
+      enabled: true,
+      kind: {
+        type: "mapping",
+        source: { area: "holdingRegisters", start: 0, quantity: 1 },
+        target: { area: "inputRegisters", start: 0, quantity: 1 },
+      },
+      trigger: { type: "onRequest" },
+      matcher: {},
+      action: { type: "copy" },
+    } as const;
+    const summary = {
+      id: "rule-1",
+      name: "Mirror HR",
+      enabled: true,
+      kind: "mapping",
+      trigger: "on request",
+      source: "HR[0..1]",
+      target: "IR[0..1]",
+    };
+    invokeMock
+      .mockResolvedValueOnce([summary])
+      .mockResolvedValueOnce(summary)
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ ...summary, enabled: false });
+
+    await expect(listRules("slave-1")).resolves.toEqual([summary]);
+    await expect(upsertRule("slave-1", rule)).resolves.toEqual(summary);
+    await expect(deleteRule("slave-1", "rule-1")).resolves.toBeUndefined();
+    await expect(setRuleEnabled("slave-1", "rule-1", false)).resolves.toEqual({
+      ...summary,
+      enabled: false,
+    });
+
+    expect(invokeMock).toHaveBeenNthCalledWith(1, "list_rules", {
+      id: "slave-1",
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(2, "upsert_rule", {
+      id: "slave-1",
+      rule,
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(3, "delete_rule", {
+      id: "slave-1",
+      ruleId: "rule-1",
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(4, "set_rule_enabled", {
+      id: "slave-1",
+      ruleId: "rule-1",
+      enabled: false,
     });
   });
 });

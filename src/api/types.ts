@@ -50,6 +50,129 @@ export type DataAreaKey =
   | "inputRegisters"
   | "holdingRegisters";
 
+export interface AreaRange {
+  area: DataAreaKey;
+  start: number;
+  quantity: number;
+}
+
+export type RuleKind =
+  | {
+      type: "value";
+      target: AreaRange;
+    }
+  | {
+      type: "mapping";
+      source: AreaRange;
+      target: AreaRange;
+    }
+  | {
+      type: "fault";
+    };
+
+export type RuleTrigger =
+  | {
+      type: "onSlaveStart";
+    }
+  | {
+      type: "intervalMs";
+      intervalMs: number;
+    }
+  | {
+      type: "onRead";
+    }
+  | {
+      type: "onWrite";
+    }
+  | {
+      type: "onRequest";
+    };
+
+export interface RequestMatcher {
+  unitId?: number | null;
+  functionCode?: number | null;
+  area?: DataAreaKey | null;
+  start?: number | null;
+  quantity?: number | null;
+}
+
+export type FaultEffect =
+  | {
+      type: "delay";
+      delayMs: number;
+    }
+  | {
+      type: "noResponse";
+    }
+  | {
+      type: "forceException";
+      exceptionCode: number;
+    }
+  | {
+      type: "disconnect";
+    }
+  | {
+      type: "corruptCrc";
+    };
+
+export type RuleAction =
+  | {
+      type: "fixed";
+      value: number;
+    }
+  | {
+      type: "randomInteger";
+      min: number;
+      max: number;
+    }
+  | {
+      type: "increment";
+      step: number;
+    }
+  | {
+      type: "decrement";
+      step: number;
+    }
+  | {
+      type: "toggle";
+    }
+  | {
+      type: "copy";
+    }
+  | {
+      type: "scaleOffset";
+      scale: number;
+      offset: number;
+    }
+  | {
+      type: "formula";
+      expression: string;
+    }
+  | {
+      type: "fault";
+      effect: FaultEffect;
+    };
+
+export interface SimulationRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  kind: RuleKind;
+  trigger: RuleTrigger;
+  matcher: RequestMatcher;
+  action: RuleAction;
+}
+
+export interface RuleSummary {
+  id: string;
+  name: string;
+  enabled: boolean;
+  kind: RuleKind["type"];
+  trigger: string;
+  target: string | null;
+  source: string | null;
+}
+
 export interface DataValue {
   address: number;
   value: number;

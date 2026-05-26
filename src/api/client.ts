@@ -6,7 +6,9 @@ import type {
   DataValue,
   ProjectIoResult,
   RegisterValue,
+  RuleSummary,
   SerialPortInfo,
+  SimulationRule,
   SlaveControlResult,
   SlaveCount,
   SlaveId,
@@ -101,6 +103,43 @@ export function writeDataValue(
     address,
     value,
   });
+}
+
+export function listRules(id: SlaveId): Promise<RuleSummary[]> {
+  return invoke<RuleSummary[]>("list_rules", { id });
+}
+
+export function upsertRule(
+  id: SlaveId,
+  rule: SimulationRule,
+): Promise<RuleSummary> {
+  return invoke<RuleSummary>("upsert_rule", { id, rule });
+}
+
+export function deleteRule(id: SlaveId, ruleId: string): Promise<void> {
+  return invoke<void>("delete_rule", { id, ruleId });
+}
+
+export function setRuleEnabled(
+  id: SlaveId,
+  ruleId: string,
+  enabled: boolean,
+): Promise<RuleSummary> {
+  return invoke<RuleSummary>("set_rule_enabled", { id, ruleId, enabled });
+}
+
+export function exportRules(
+  id: SlaveId,
+  path: string,
+): Promise<ProjectIoResult> {
+  return invoke<ProjectIoResult>("export_rules", { id, path });
+}
+
+export function importRules(
+  id: SlaveId,
+  path: string,
+): Promise<RuleSummary[]> {
+  return invoke<RuleSummary[]>("import_rules", { id, path });
 }
 
 export function listTrafficEvents(id?: SlaveId): Promise<TrafficEventInfo[]> {
