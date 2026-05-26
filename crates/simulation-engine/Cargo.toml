@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+automation = { path = "../automation" }
 chrono.workspace = true
 modbus-core = { path = "../modbus-core" }
 serde.workspace = true

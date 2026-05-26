@@ -2,6 +2,10 @@ use modbus_core::{registers::RegisterStore, types::DataArea};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+const MAX_EXPRESSION_LEN: usize = 1_024;
+const MAX_TOKEN_COUNT: usize = 256;
+const MAX_PARSE_DEPTH: usize = 64;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Rule {
     IncrementHoldingRegister { address: u16, step: u16 },
@@ -31,6 +35,12 @@ pub struct FormulaContext {
 
 #[derive(Debug, Error, PartialEq)]
 pub enum FormulaError {
+    #[error("expression is too long")]
+    ExpressionTooLong,
+    #[error("expression has too many tokens")]
+    TooManyTokens,
+    #[error("expression nesting is too deep")]
+    MaxParseDepthExceeded,
     #[error("unexpected token")]
     UnexpectedToken,
     #[error("unknown identifier {0}")]
@@ -54,9 +64,12 @@ pub enum FormulaError {
 }
 
 pub fn evaluate_formula(expression: &str, context: &FormulaContext) -> Result<f64, FormulaError> {
+    if expression.len() > MAX_EXPRESSION_LEN {
+        return Err(FormulaError::ExpressionTooLong);
+    }
     let tokens = Lexer::new(expression).tokenize()?;
     let mut parser = Parser { tokens, at: 0 };
-    let value = parser.parse_comparison(context)?;
+    let value = parser.parse_comparison(context, 0)?;
     if parser.peek() != &Token::End {
         return Err(FormulaError::TrailingInput);
     }
@@ -162,6 +175,9 @@ impl<'a> Lexer<'a> {
                 }
                 _ => return Err(FormulaError::UnexpectedToken),
             }
+            if tokens.len() > MAX_TOKEN_COUNT {
+                return Err(FormulaError::TooManyTokens);
+            }
         }
         tokens.push(Token::End);
         Ok(tokens)
@@ -227,8 +243,13 @@ struct Parser {
 }
 
 impl Parser {
-    fn parse_comparison(&mut self, context: &FormulaContext) -> Result<f64, FormulaError> {
-        let mut left = self.parse_additive(context)?;
+    fn parse_comparison(
+        &mut self,
+        context: &FormulaContext,
+        depth: usize,
+    ) -> Result<f64, FormulaError> {
+        check_depth(depth)?;
+        let mut left = self.parse_additive(context, depth + 1)?;
         loop {
             let op = self.peek().clone();
             let compare = match op {
@@ -241,40 +262,50 @@ impl Parser {
                 _ => break,
             };
             self.advance();
-            let right = self.parse_additive(context)?;
+            let right = self.parse_additive(context, depth + 1)?;
             left = if compare(left, right) { 1.0 } else { 0.0 };
         }
         Ok(left)
     }
 
-    fn parse_additive(&mut self, context: &FormulaContext) -> Result<f64, FormulaError> {
-        let mut value = self.parse_multiplicative(context)?;
+    fn parse_additive(
+        &mut self,
+        context: &FormulaContext,
+        depth: usize,
+    ) -> Result<f64, FormulaError> {
+        check_depth(depth)?;
+        let mut value = self.parse_multiplicative(context, depth + 1)?;
         loop {
             match self.peek() {
                 Token::Plus => {
                     self.advance();
-                    value += self.parse_multiplicative(context)?;
+                    value += self.parse_multiplicative(context, depth + 1)?;
                 }
                 Token::Minus => {
                     self.advance();
-                    value -= self.parse_multiplicative(context)?;
+                    value -= self.parse_multiplicative(context, depth + 1)?;
                 }
                 _ => return Ok(value),
             }
         }
     }
 
-    fn parse_multiplicative(&mut self, context: &FormulaContext) -> Result<f64, FormulaError> {
-        let mut value = self.parse_unary(context)?;
+    fn parse_multiplicative(
+        &mut self,
+        context: &FormulaContext,
+        depth: usize,
+    ) -> Result<f64, FormulaError> {
+        check_depth(depth)?;
+        let mut value = self.parse_unary(context, depth + 1)?;
         loop {
             match self.peek() {
                 Token::Star => {
                     self.advance();
-                    value *= self.parse_unary(context)?;
+                    value *= self.parse_unary(context, depth + 1)?;
                 }
                 Token::Slash => {
                     self.advance();
-                    let divisor = self.parse_unary(context)?;
+                    let divisor = self.parse_unary(context, depth + 1)?;
                     if divisor == 0.0 {
                         return Err(FormulaError::DivisionByZero);
                     }
@@ -285,34 +316,40 @@ impl Parser {
         }
     }
 
-    fn parse_unary(&mut self, context: &FormulaContext) -> Result<f64, FormulaError> {
+    fn parse_unary(&mut self, context: &FormulaContext, depth: usize) -> Result<f64, FormulaError> {
+        check_depth(depth)?;
         match self.peek() {
             Token::Minus => {
                 self.advance();
-                Ok(-self.parse_unary(context)?)
+                Ok(-self.parse_unary(context, depth + 1)?)
             }
             Token::Plus => {
                 self.advance();
-                self.parse_unary(context)
+                self.parse_unary(context, depth + 1)
             }
-            _ => self.parse_primary(context),
+            _ => self.parse_primary(context, depth + 1),
         }
     }
 
-    fn parse_primary(&mut self, context: &FormulaContext) -> Result<f64, FormulaError> {
+    fn parse_primary(
+        &mut self,
+        context: &FormulaContext,
+        depth: usize,
+    ) -> Result<f64, FormulaError> {
+        check_depth(depth)?;
         match self.advance().clone() {
             Token::Number(value) => Ok(value),
             Token::Ident(name) => {
                 if self.peek() == &Token::LParen {
                     self.advance();
-                    let args = self.parse_arguments(context)?;
+                    let args = self.parse_arguments(context, depth + 1)?;
                     call_function(&name, args, context)
                 } else {
                     identifier_value(&name, context)
                 }
             }
             Token::LParen => {
-                let value = self.parse_comparison(context)?;
+                let value = self.parse_comparison(context, depth + 1)?;
                 if self.advance() != &Token::RParen {
                     return Err(FormulaError::UnexpectedToken);
                 }
@@ -322,14 +359,19 @@ impl Parser {
         }
     }
 
-    fn parse_arguments(&mut self, context: &FormulaContext) -> Result<Vec<f64>, FormulaError> {
+    fn parse_arguments(
+        &mut self,
+        context: &FormulaContext,
+        depth: usize,
+    ) -> Result<Vec<f64>, FormulaError> {
+        check_depth(depth)?;
         let mut args = Vec::new();
         if self.peek() == &Token::RParen {
             self.advance();
             return Ok(args);
         }
         loop {
-            args.push(self.parse_comparison(context)?);
+            args.push(self.parse_comparison(context, depth + 1)?);
             match self.advance() {
                 Token::Comma => {}
                 Token::RParen => return Ok(args),
@@ -348,6 +390,14 @@ impl Parser {
             self.at += 1;
         }
         self.tokens.get(current).unwrap_or(&Token::End)
+    }
+}
+
+fn check_depth(depth: usize) -> Result<(), FormulaError> {
+    if depth > MAX_PARSE_DEPTH {
+        Err(FormulaError::MaxParseDepthExceeded)
+    } else {
+        Ok(())
     }
 }
 
@@ -392,7 +442,8 @@ fn call_function(
             if args[0] > args[1] {
                 return Err(FormulaError::InvalidRandomRange);
             }
-            Ok(args[0] + random_unit(context.random_seed.unwrap_or(0)) * (args[1] - args[0]))
+            let seed = context.random_seed.unwrap_or(context.time_ms as u64);
+            Ok(args[0] + random_unit(seed) * (args[1] - args[0]))
         }
         _ => Err(FormulaError::UnknownFunction(name.to_string())),
     }
@@ -422,7 +473,7 @@ fn random_unit(seed: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{FormulaContext, Rule, apply_rule, evaluate_formula};
+    use super::{FormulaContext, FormulaError, Rule, apply_rule, evaluate_formula};
     use modbus_core::{registers::RegisterStore, types::DataArea};
 
     #[test]
@@ -496,5 +547,71 @@ mod tests {
 
         assert_eq!(first, second);
         assert!((10.0..=20.0).contains(&first));
+    }
+
+    #[test]
+    fn formula_evaluator_rejects_too_long_or_deep_expressions() {
+        let context = FormulaContext::default();
+        let too_long = "1".repeat(2_000);
+        let too_deep = format!("{}source{}", "(".repeat(80), ")".repeat(80));
+
+        assert_eq!(
+            evaluate_formula(&too_long, &context),
+            Err(FormulaError::ExpressionTooLong)
+        );
+        assert_eq!(
+            evaluate_formula(&too_deep, &context),
+            Err(FormulaError::MaxParseDepthExceeded)
+        );
+    }
+
+    #[test]
+    fn formula_evaluator_rejects_too_many_tokens() {
+        let context = FormulaContext::default();
+        let too_many_tokens = vec!["1"; 180].join("+");
+
+        assert_eq!(
+            evaluate_formula(&too_many_tokens, &context),
+            Err(FormulaError::TooManyTokens)
+        );
+    }
+
+    #[test]
+    fn formula_evaluator_reports_common_syntax_errors() {
+        let context = FormulaContext::default();
+
+        assert_eq!(
+            evaluate_formula("source / 0", &context),
+            Err(FormulaError::DivisionByZero)
+        );
+        assert!(matches!(
+            evaluate_formula("min(source)", &context),
+            Err(FormulaError::WrongArity { .. })
+        ));
+        assert_eq!(
+            evaluate_formula("clamp(source, 10, 1)", &context),
+            Err(FormulaError::InvalidClampRange)
+        );
+        assert_eq!(
+            evaluate_formula("source target", &context),
+            Err(FormulaError::TrailingInput)
+        );
+    }
+
+    #[test]
+    fn formula_random_uses_time_ms_without_explicit_seed() {
+        let early = FormulaContext {
+            time_ms: 1.0,
+            ..FormulaContext::default()
+        };
+        let later = FormulaContext {
+            time_ms: 2.0,
+            ..FormulaContext::default()
+        };
+
+        assert_ne!(
+            evaluate_formula("random(0, 1000000)", &early).unwrap(),
+            evaluate_formula("random(0, 1000000)", &later).unwrap()
+        );
     }
 }

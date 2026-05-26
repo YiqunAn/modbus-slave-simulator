@@ -1,40 +1,7 @@
 use crate::rules::{AreaRange, RuleAction, RuleKind, SimulationRule};
+use automation::rules::{FormulaContext, FormulaError, evaluate_formula};
 use modbus_core::{registers::RegisterStore, types::DataArea};
 use thiserror::Error;
-
-#[derive(Debug, Clone, Default)]
-struct FormulaContext {
-    source: f64,
-    target: f64,
-    index: f64,
-    time_ms: f64,
-    write_value: f64,
-    random_seed: Option<u64>,
-}
-
-#[derive(Debug, Error, PartialEq)]
-pub enum FormulaError {
-    #[error("unexpected token")]
-    UnexpectedToken,
-    #[error("unknown identifier {0}")]
-    UnknownIdentifier(String),
-    #[error("unknown function {0}")]
-    UnknownFunction(String),
-    #[error("function {name} expected {expected} arguments but got {actual}")]
-    WrongArity {
-        name: String,
-        expected: usize,
-        actual: usize,
-    },
-    #[error("division by zero")]
-    DivisionByZero,
-    #[error("invalid random range")]
-    InvalidRandomRange,
-    #[error("invalid clamp range")]
-    InvalidClampRange,
-    #[error("trailing input")]
-    TrailingInput,
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuleContext {
@@ -70,6 +37,8 @@ pub enum RuleExecutionError {
     FaultActionUnsupported,
     #[error("random integer min must be less than or equal to max")]
     InvalidRandomRange,
+    #[error("increment and decrement steps must be non-negative")]
+    NegativeStep,
     #[error("mapping source and target quantities must match")]
     MappingQuantityMismatch,
     #[error("address range exceeds data area bounds")]
@@ -154,8 +123,18 @@ fn evaluate_action(
     match action {
         RuleAction::Fixed { value } => Ok(*value),
         RuleAction::RandomInteger { min, max } => random_integer(*min, *max, index, context),
-        RuleAction::Increment { step } => Ok(target.saturating_add(*step)),
-        RuleAction::Decrement { step } => Ok(target.saturating_sub(*step)),
+        RuleAction::Increment { step } => {
+            if *step < 0 {
+                return Err(RuleExecutionError::NegativeStep);
+            }
+            Ok(target.saturating_add(*step))
+        }
+        RuleAction::Decrement { step } => {
+            if *step < 0 {
+                return Err(RuleExecutionError::NegativeStep);
+            }
+            Ok(target.saturating_sub(*step))
+        }
         RuleAction::Toggle => Ok(if target == 0 { 1 } else { 0 }),
         RuleAction::Copy => Ok(source),
         RuleAction::ScaleOffset { scale, offset } => {
@@ -213,12 +192,13 @@ fn random_integer(
     if min > max {
         return Err(RuleExecutionError::InvalidRandomRange);
     }
-    let span = (max - min + 1) as u64;
+    let span = (max as i128 - min as i128 + 1) as u128;
     let seed = context
         .random_seed
         .unwrap_or(context.time_ms)
         .wrapping_add(u64::from(index));
-    Ok(min + (splitmix64(seed) % span) as i64)
+    let offset = (splitmix64(seed) as u128) % span;
+    Ok((min as i128 + offset as i128) as i64)
 }
 
 fn splitmix64(seed: u64) -> u64 {
@@ -240,365 +220,6 @@ fn ensure_range_in_bounds(range: &AreaRange) -> Result<(), RuleExecutionError> {
     } else {
         Ok(())
     }
-}
-
-fn evaluate_formula(expression: &str, context: &FormulaContext) -> Result<f64, FormulaError> {
-    let tokens = Lexer::new(expression).tokenize()?;
-    let mut parser = Parser { tokens, at: 0 };
-    let value = parser.parse_comparison(context)?;
-    if parser.peek() != &Token::End {
-        return Err(FormulaError::TrailingInput);
-    }
-    Ok(value)
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum Token {
-    Number(f64),
-    Ident(String),
-    Plus,
-    Minus,
-    Star,
-    Slash,
-    LParen,
-    RParen,
-    Comma,
-    Greater,
-    GreaterEqual,
-    Less,
-    LessEqual,
-    EqualEqual,
-    BangEqual,
-    End,
-}
-
-struct Lexer<'a> {
-    input: &'a str,
-    at: usize,
-}
-
-impl<'a> Lexer<'a> {
-    fn new(input: &'a str) -> Self {
-        Self { input, at: 0 }
-    }
-
-    fn tokenize(mut self) -> Result<Vec<Token>, FormulaError> {
-        let mut tokens = Vec::new();
-        while let Some(ch) = self.peek_char() {
-            match ch {
-                ' ' | '\t' | '\r' | '\n' => self.advance_char(),
-                '0'..='9' | '.' => tokens.push(self.number()?),
-                'a'..='z' | 'A'..='Z' | '_' => tokens.push(self.ident()),
-                '+' => {
-                    self.advance_char();
-                    tokens.push(Token::Plus);
-                }
-                '-' => {
-                    self.advance_char();
-                    tokens.push(Token::Minus);
-                }
-                '*' => {
-                    self.advance_char();
-                    tokens.push(Token::Star);
-                }
-                '/' => {
-                    self.advance_char();
-                    tokens.push(Token::Slash);
-                }
-                '(' => {
-                    self.advance_char();
-                    tokens.push(Token::LParen);
-                }
-                ')' => {
-                    self.advance_char();
-                    tokens.push(Token::RParen);
-                }
-                ',' => {
-                    self.advance_char();
-                    tokens.push(Token::Comma);
-                }
-                '>' => {
-                    self.advance_char();
-                    tokens.push(if self.match_char('=') {
-                        Token::GreaterEqual
-                    } else {
-                        Token::Greater
-                    });
-                }
-                '<' => {
-                    self.advance_char();
-                    tokens.push(if self.match_char('=') {
-                        Token::LessEqual
-                    } else {
-                        Token::Less
-                    });
-                }
-                '=' => {
-                    self.advance_char();
-                    if !self.match_char('=') {
-                        return Err(FormulaError::UnexpectedToken);
-                    }
-                    tokens.push(Token::EqualEqual);
-                }
-                '!' => {
-                    self.advance_char();
-                    if !self.match_char('=') {
-                        return Err(FormulaError::UnexpectedToken);
-                    }
-                    tokens.push(Token::BangEqual);
-                }
-                _ => return Err(FormulaError::UnexpectedToken),
-            }
-        }
-        tokens.push(Token::End);
-        Ok(tokens)
-    }
-
-    fn number(&mut self) -> Result<Token, FormulaError> {
-        let start = self.at;
-        let mut saw_digit = false;
-        while matches!(self.peek_char(), Some('0'..='9')) {
-            saw_digit = true;
-            self.advance_char();
-        }
-        if self.peek_char() == Some('.') {
-            self.advance_char();
-            while matches!(self.peek_char(), Some('0'..='9')) {
-                saw_digit = true;
-                self.advance_char();
-            }
-        }
-        if !saw_digit {
-            return Err(FormulaError::UnexpectedToken);
-        }
-        let value = self.input[start..self.at]
-            .parse()
-            .map_err(|_| FormulaError::UnexpectedToken)?;
-        Ok(Token::Number(value))
-    }
-
-    fn ident(&mut self) -> Token {
-        let start = self.at;
-        while matches!(
-            self.peek_char(),
-            Some('a'..='z' | 'A'..='Z' | '0'..='9' | '_')
-        ) {
-            self.advance_char();
-        }
-        Token::Ident(self.input[start..self.at].to_string())
-    }
-
-    fn peek_char(&self) -> Option<char> {
-        self.input[self.at..].chars().next()
-    }
-
-    fn advance_char(&mut self) {
-        if let Some(ch) = self.peek_char() {
-            self.at += ch.len_utf8();
-        }
-    }
-
-    fn match_char(&mut self, expected: char) -> bool {
-        if self.peek_char() == Some(expected) {
-            self.advance_char();
-            true
-        } else {
-            false
-        }
-    }
-}
-
-struct Parser {
-    tokens: Vec<Token>,
-    at: usize,
-}
-
-impl Parser {
-    fn parse_comparison(&mut self, context: &FormulaContext) -> Result<f64, FormulaError> {
-        let mut left = self.parse_additive(context)?;
-        loop {
-            let op = self.peek().clone();
-            let compare = match op {
-                Token::Greater => |a: f64, b: f64| a > b,
-                Token::GreaterEqual => |a: f64, b: f64| a >= b,
-                Token::Less => |a: f64, b: f64| a < b,
-                Token::LessEqual => |a: f64, b: f64| a <= b,
-                Token::EqualEqual => |a: f64, b: f64| (a - b).abs() <= f64::EPSILON,
-                Token::BangEqual => |a: f64, b: f64| (a - b).abs() > f64::EPSILON,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_additive(context)?;
-            left = if compare(left, right) { 1.0 } else { 0.0 };
-        }
-        Ok(left)
-    }
-
-    fn parse_additive(&mut self, context: &FormulaContext) -> Result<f64, FormulaError> {
-        let mut value = self.parse_multiplicative(context)?;
-        loop {
-            match self.peek() {
-                Token::Plus => {
-                    self.advance();
-                    value += self.parse_multiplicative(context)?;
-                }
-                Token::Minus => {
-                    self.advance();
-                    value -= self.parse_multiplicative(context)?;
-                }
-                _ => return Ok(value),
-            }
-        }
-    }
-
-    fn parse_multiplicative(&mut self, context: &FormulaContext) -> Result<f64, FormulaError> {
-        let mut value = self.parse_unary(context)?;
-        loop {
-            match self.peek() {
-                Token::Star => {
-                    self.advance();
-                    value *= self.parse_unary(context)?;
-                }
-                Token::Slash => {
-                    self.advance();
-                    let divisor = self.parse_unary(context)?;
-                    if divisor == 0.0 {
-                        return Err(FormulaError::DivisionByZero);
-                    }
-                    value /= divisor;
-                }
-                _ => return Ok(value),
-            }
-        }
-    }
-
-    fn parse_unary(&mut self, context: &FormulaContext) -> Result<f64, FormulaError> {
-        match self.peek() {
-            Token::Minus => {
-                self.advance();
-                Ok(-self.parse_unary(context)?)
-            }
-            Token::Plus => {
-                self.advance();
-                self.parse_unary(context)
-            }
-            _ => self.parse_primary(context),
-        }
-    }
-
-    fn parse_primary(&mut self, context: &FormulaContext) -> Result<f64, FormulaError> {
-        match self.advance().clone() {
-            Token::Number(value) => Ok(value),
-            Token::Ident(name) => {
-                if self.peek() == &Token::LParen {
-                    self.advance();
-                    let args = self.parse_arguments(context)?;
-                    call_function(&name, args, context)
-                } else {
-                    identifier_value(&name, context)
-                }
-            }
-            Token::LParen => {
-                let value = self.parse_comparison(context)?;
-                if self.advance() != &Token::RParen {
-                    return Err(FormulaError::UnexpectedToken);
-                }
-                Ok(value)
-            }
-            _ => Err(FormulaError::UnexpectedToken),
-        }
-    }
-
-    fn parse_arguments(&mut self, context: &FormulaContext) -> Result<Vec<f64>, FormulaError> {
-        let mut args = Vec::new();
-        if self.peek() == &Token::RParen {
-            self.advance();
-            return Ok(args);
-        }
-        loop {
-            args.push(self.parse_comparison(context)?);
-            match self.advance() {
-                Token::Comma => {}
-                Token::RParen => return Ok(args),
-                _ => return Err(FormulaError::UnexpectedToken),
-            }
-        }
-    }
-
-    fn peek(&self) -> &Token {
-        self.tokens.get(self.at).unwrap_or(&Token::End)
-    }
-
-    fn advance(&mut self) -> &Token {
-        let current = self.at;
-        if self.at < self.tokens.len() {
-            self.at += 1;
-        }
-        self.tokens.get(current).unwrap_or(&Token::End)
-    }
-}
-
-fn identifier_value(name: &str, context: &FormulaContext) -> Result<f64, FormulaError> {
-    match name {
-        "source" => Ok(context.source),
-        "target" => Ok(context.target),
-        "index" => Ok(context.index),
-        "timeMs" => Ok(context.time_ms),
-        "writeValue" => Ok(context.write_value),
-        _ => Err(FormulaError::UnknownIdentifier(name.to_string())),
-    }
-}
-
-fn call_function(
-    name: &str,
-    args: Vec<f64>,
-    context: &FormulaContext,
-) -> Result<f64, FormulaError> {
-    match name {
-        "min" => {
-            expect_arity(name, &args, 2)?;
-            Ok(args[0].min(args[1]))
-        }
-        "max" => {
-            expect_arity(name, &args, 2)?;
-            Ok(args[0].max(args[1]))
-        }
-        "clamp" => {
-            expect_arity(name, &args, 3)?;
-            if args[1] > args[2] {
-                return Err(FormulaError::InvalidClampRange);
-            }
-            Ok(args[0].clamp(args[1], args[2]))
-        }
-        "round" => {
-            expect_arity(name, &args, 1)?;
-            Ok(args[0].round())
-        }
-        "random" => {
-            expect_arity(name, &args, 2)?;
-            if args[0] > args[1] {
-                return Err(FormulaError::InvalidRandomRange);
-            }
-            Ok(args[0] + random_unit(context.random_seed.unwrap_or(0)) * (args[1] - args[0]))
-        }
-        _ => Err(FormulaError::UnknownFunction(name.to_string())),
-    }
-}
-
-fn expect_arity(name: &str, args: &[f64], expected: usize) -> Result<(), FormulaError> {
-    if args.len() == expected {
-        Ok(())
-    } else {
-        Err(FormulaError::WrongArity {
-            name: name.to_string(),
-            expected,
-            actual: args.len(),
-        })
-    }
-}
-
-fn random_unit(seed: u64) -> f64 {
-    (splitmix64(seed) as f64) / (u64::MAX as f64)
 }
 
 #[cfg(test)]
@@ -763,5 +384,145 @@ mod tests {
                 RuleAction::Copy,
             )
         }
+    }
+
+    #[test]
+    fn disabled_rule_does_not_write() {
+        let mut store = RegisterStore::new_full_range();
+        let mut rule = value_rule(
+            AreaRange::new(DataArea::HoldingRegisters, 1, 1),
+            RuleAction::Fixed { value: 99 },
+        );
+        rule.enabled = false;
+
+        let execution = apply_rule(&mut store, &rule, RuleContext::manual()).unwrap();
+
+        assert!(execution.writes.is_empty());
+        assert_eq!(store.read_register(DataArea::HoldingRegisters, 1), Some(0));
+    }
+
+    #[test]
+    fn rejects_fault_unsupported_out_of_bounds_and_mapping_quantity_mismatch() {
+        let mut store = RegisterStore::new_full_range();
+        let fault = SimulationRule {
+            kind: crate::rules::RuleKind::Fault,
+            action: RuleAction::Copy,
+            ..value_rule(
+                AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+                RuleAction::Copy,
+            )
+        };
+        let out_of_bounds = value_rule(
+            AreaRange::new(DataArea::HoldingRegisters, u16::MAX, 2),
+            RuleAction::Copy,
+        );
+        let mismatch = SimulationRule::mapping(
+            "mismatch",
+            AreaRange::new(DataArea::HoldingRegisters, 0, 2),
+            AreaRange::new(DataArea::InputRegisters, 0, 1),
+            RuleAction::Copy,
+        );
+
+        assert_eq!(
+            apply_rule(&mut store, &fault, RuleContext::manual()).unwrap_err(),
+            super::RuleExecutionError::FaultActionUnsupported
+        );
+        assert_eq!(
+            apply_rule(&mut store, &out_of_bounds, RuleContext::manual()).unwrap_err(),
+            super::RuleExecutionError::AddressRangeOutOfBounds
+        );
+        assert_eq!(
+            apply_rule(&mut store, &mismatch, RuleContext::manual()).unwrap_err(),
+            super::RuleExecutionError::MappingQuantityMismatch
+        );
+    }
+
+    #[test]
+    fn rejects_negative_increment_and_decrement_steps() {
+        let mut store = RegisterStore::new_full_range();
+
+        assert_eq!(
+            apply_rule(
+                &mut store,
+                &value_rule(
+                    AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+                    RuleAction::Increment { step: -1 }
+                ),
+                RuleContext::manual()
+            )
+            .unwrap_err(),
+            super::RuleExecutionError::NegativeStep
+        );
+        assert_eq!(
+            apply_rule(
+                &mut store,
+                &value_rule(
+                    AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+                    RuleAction::Decrement { step: -1 }
+                ),
+                RuleContext::manual()
+            )
+            .unwrap_err(),
+            super::RuleExecutionError::NegativeStep
+        );
+    }
+
+    #[test]
+    fn clamps_negative_register_values_and_false_bits() {
+        let mut store = RegisterStore::new_full_range();
+        store.set_bit(DataArea::Coils, 2, true);
+
+        apply_rule(
+            &mut store,
+            &value_rule(
+                AreaRange::new(DataArea::HoldingRegisters, 1, 1),
+                RuleAction::Fixed { value: -50 },
+            ),
+            RuleContext::manual(),
+        )
+        .unwrap();
+        apply_rule(
+            &mut store,
+            &value_rule(
+                AreaRange::new(DataArea::Coils, 2, 1),
+                RuleAction::Fixed { value: 0 },
+            ),
+            RuleContext::manual(),
+        )
+        .unwrap();
+
+        assert_eq!(store.read_register(DataArea::HoldingRegisters, 1), Some(0));
+        assert_eq!(store.read_bit(DataArea::Coils, 2), Some(false));
+    }
+
+    #[test]
+    fn rejects_invalid_and_wide_random_integer_ranges() {
+        let mut store = RegisterStore::new_full_range();
+
+        assert_eq!(
+            apply_rule(
+                &mut store,
+                &value_rule(
+                    AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+                    RuleAction::RandomInteger { min: 20, max: 10 }
+                ),
+                RuleContext::manual()
+            )
+            .unwrap_err(),
+            super::RuleExecutionError::InvalidRandomRange
+        );
+
+        apply_rule(
+            &mut store,
+            &value_rule(
+                AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+                RuleAction::RandomInteger {
+                    min: i64::MIN,
+                    max: i64::MAX,
+                },
+            ),
+            RuleContext::manual(),
+        )
+        .unwrap();
     }
 }
