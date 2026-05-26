@@ -1,7 +1,104 @@
-use crate::state::AppState;
-use simulation_engine::model::SlaveConfig;
+use crate::state::{AppState, TrafficLogStore};
+use chrono::Utc;
+use modbus_core::{
+    functions::read_holding_registers as read_holding_register_values, registers::RegisterStore,
+    types::DataArea,
+};
+use project_format::{
+    package::{read_project, write_project},
+    schema::ProjectFile,
+};
+use serde::Serialize;
+use simulation_engine::events::{TrafficEvent, TrafficStatus};
+use simulation_engine::model::{
+    BitValue, InitialValues, RegisterValue, SlaveConfig, TransportConfig,
+};
 use simulation_engine::runtime::SimulationRuntime;
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File},
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
+    thread,
+    time::Duration,
+};
 use tauri::State;
+use transport_serial::{
+    RtuSerialSettings, SerialTrafficCallback, SerialTrafficStatus, open_rtu_port,
+    run_rtu_slave_with_port_and_traffic,
+};
+use transport_tcp::{TcpTrafficCallback, TcpTrafficStatus, run_tcp_slave_with_traffic};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SlaveSummary {
+    pub id: String,
+    pub name: String,
+    pub unit_id: u8,
+    pub transport: String,
+    pub endpoint: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SerialPortSummary {
+    pub port_name: String,
+    pub port_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SlaveControlResult {
+    pub id: String,
+    pub status: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterValueSummary {
+    pub address: u16,
+    pub value: u16,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DataValueSummary {
+    pub address: u16,
+    pub value: u16,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficEventSummary {
+    pub id: String,
+    pub at: String,
+    pub slave_id: String,
+    pub slave_name: String,
+    pub unit_id: u8,
+    pub function_code: String,
+    pub request_hex: String,
+    pub response_hex: String,
+    pub status: String,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficLogInfo {
+    pub enabled: bool,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectIoResult {
+    pub path: String,
+    pub name: String,
+    pub slave_count: usize,
+}
 
 fn add_tcp_slave_to_runtime(
     runtime: &mut SimulationRuntime,
@@ -12,6 +109,249 @@ fn add_tcp_slave_to_runtime(
     runtime
         .add_slave(SlaveConfig::tcp(name, unit_id, port))
         .to_string()
+}
+
+fn add_rtu_slave_to_runtime(
+    runtime: &mut SimulationRuntime,
+    name: String,
+    unit_id: u8,
+    port_name: String,
+    baud_rate: u32,
+    parity: String,
+    data_bits: u8,
+    stop_bits: u8,
+) -> String {
+    runtime
+        .add_slave(SlaveConfig::rtu(
+            name, unit_id, port_name, baud_rate, parity, data_bits, stop_bits,
+        ))
+        .to_string()
+}
+
+fn summarize_slaves(runtime: &SimulationRuntime, running_ids: &HashSet<Uuid>) -> Vec<SlaveSummary> {
+    runtime
+        .slaves()
+        .iter()
+        .map(|slave| {
+            let (transport, endpoint) = match &slave.config.transport {
+                TransportConfig::Tcp { bind, port } => ("tcp".into(), format!("{bind}:{port}")),
+                TransportConfig::Rtu {
+                    port_name,
+                    baud_rate,
+                    ..
+                } => ("rtu".into(), format!("{port_name} @ {baud_rate}")),
+            };
+
+            SlaveSummary {
+                id: slave.config.id.to_string(),
+                name: slave.config.name.clone(),
+                unit_id: slave.config.unit_id,
+                transport,
+                endpoint,
+                status: if running_ids.contains(&slave.config.id) {
+                    "Running".into()
+                } else {
+                    "Stopped".into()
+                },
+            }
+        })
+        .collect()
+}
+
+fn parse_slave_id(id: &str) -> Result<Uuid, String> {
+    Uuid::parse_str(id).map_err(|_| format!("invalid slave id {id}"))
+}
+
+fn running_ids(state: &AppState) -> Result<HashSet<Uuid>, String> {
+    let running = state
+        .running_slaves
+        .lock()
+        .map_err(|_| "running slave lock poisoned".to_string())?;
+    Ok(running.keys().copied().collect())
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn function_label(function_code: u8) -> String {
+    let name = match function_code {
+        0x01 => "Read Coils",
+        0x02 => "Read Discrete Inputs",
+        0x03 => "Read Holding Registers",
+        0x04 => "Read Input Registers",
+        0x05 => "Write Single Coil",
+        0x06 => "Write Single Register",
+        0x08 => "Diagnostics",
+        0x0B => "Get Comm Event Counter",
+        0x0F => "Write Multiple Coils",
+        0x10 => "Write Multiple Registers",
+        0x11 => "Report Server ID",
+        0x16 => "Mask Write Register",
+        0x17 => "Read/Write Multiple Registers",
+        _ => "Unknown",
+    };
+    format!("0x{function_code:02X} {name}")
+}
+
+fn traffic_status_label(status: &TrafficStatus) -> String {
+    match status {
+        TrafficStatus::Ok => "OK".into(),
+        TrafficStatus::Exception { code } => format!("Exception {code}"),
+        TrafficStatus::TransportError { .. } => "Transport".into(),
+    }
+}
+
+fn serial_traffic_status(status: SerialTrafficStatus) -> TrafficStatus {
+    match status {
+        SerialTrafficStatus::Ok => TrafficStatus::Ok,
+        SerialTrafficStatus::Exception { code } => TrafficStatus::Exception { code },
+    }
+}
+
+fn tcp_traffic_status(status: TcpTrafficStatus) -> TrafficStatus {
+    match status {
+        TcpTrafficStatus::Ok => TrafficStatus::Ok,
+        TcpTrafficStatus::Exception { code } => TrafficStatus::Exception { code },
+    }
+}
+
+fn record_traffic_event(
+    traffic_events: &Arc<std::sync::Mutex<Vec<TrafficEvent>>>,
+    traffic_log: &Arc<TrafficLogStore>,
+    traffic_event: TrafficEvent,
+) {
+    if let Err(error) = traffic_log.append(&traffic_event) {
+        eprintln!("failed to append traffic log: {error}");
+    }
+
+    if let Ok(mut events) = traffic_events.lock() {
+        events.push(traffic_event);
+        let overflow = events.len().saturating_sub(1_000);
+        if overflow > 0 {
+            events.drain(0..overflow);
+        }
+    }
+}
+
+fn normalize_project_path(path: impl Into<PathBuf>) -> PathBuf {
+    let mut path = path.into();
+    if path.extension().is_none() {
+        path.set_extension("mbsim");
+    }
+    path
+}
+
+fn project_from_runtime(runtime: &SimulationRuntime, name: String) -> ProjectFile {
+    let mut project = ProjectFile::new(name);
+    project.slaves.extend(runtime.slaves().iter().map(|slave| {
+        let mut config = slave.config.clone();
+        if let Ok(store) = slave.store.lock() {
+            config.initial_values = initial_values_from_store(&store);
+        }
+        config
+    }));
+    project
+}
+
+fn initial_values_from_store(store: &RegisterStore) -> InitialValues {
+    InitialValues {
+        coils: store
+            .non_default_bits(DataArea::Coils)
+            .into_iter()
+            .map(|(address, value)| BitValue { address, value })
+            .collect(),
+        discrete_inputs: store
+            .non_default_bits(DataArea::DiscreteInputs)
+            .into_iter()
+            .map(|(address, value)| BitValue { address, value })
+            .collect(),
+        input_registers: store
+            .non_default_registers(DataArea::InputRegisters)
+            .into_iter()
+            .map(|(address, value)| RegisterValue { address, value })
+            .collect(),
+        holding_registers: store
+            .non_default_registers(DataArea::HoldingRegisters)
+            .into_iter()
+            .map(|(address, value)| RegisterValue { address, value })
+            .collect(),
+    }
+}
+
+fn parse_data_area(area: &str) -> Result<DataArea, String> {
+    match area {
+        "coils" => Ok(DataArea::Coils),
+        "discreteInputs" => Ok(DataArea::DiscreteInputs),
+        "inputRegisters" => Ok(DataArea::InputRegisters),
+        "holdingRegisters" => Ok(DataArea::HoldingRegisters),
+        _ => Err(format!("unsupported data area {area}")),
+    }
+}
+
+fn read_area_values(
+    store: &RegisterStore,
+    area: DataArea,
+    start: u16,
+    quantity: u16,
+) -> Vec<DataValueSummary> {
+    (0..quantity)
+        .map(|offset| {
+            let address = start + offset;
+            let value = match area {
+                DataArea::Coils | DataArea::DiscreteInputs => {
+                    u16::from(store.read_bit(area, address).unwrap_or(false))
+                }
+                DataArea::InputRegisters | DataArea::HoldingRegisters => {
+                    store.read_register(area, address).unwrap_or(0)
+                }
+            };
+            DataValueSummary { address, value }
+        })
+        .collect()
+}
+
+fn save_runtime_project(
+    runtime: &SimulationRuntime,
+    path: impl Into<PathBuf>,
+    name: String,
+) -> Result<ProjectIoResult, String> {
+    let path = normalize_project_path(path);
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let project = project_from_runtime(runtime, name);
+    let file = File::create(&path).map_err(|error| error.to_string())?;
+    write_project(file, &project).map_err(|error| error.to_string())?;
+
+    Ok(ProjectIoResult {
+        path: path.display().to_string(),
+        name: project.name,
+        slave_count: project.slaves.len(),
+    })
+}
+
+fn load_runtime_project(
+    runtime: &mut SimulationRuntime,
+    path: impl AsRef<Path>,
+) -> Result<ProjectIoResult, String> {
+    let path = path.as_ref();
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    let project = read_project(file).map_err(|error| error.to_string())?;
+    let result = ProjectIoResult {
+        path: path.display().to_string(),
+        name: project.name,
+        slave_count: project.slaves.len(),
+    };
+    runtime.replace_slaves(project.slaves);
+    Ok(result)
 }
 
 #[tauri::command]
@@ -29,6 +369,37 @@ pub fn create_tcp_slave(
 }
 
 #[tauri::command]
+pub fn create_rtu_slave(
+    state: State<'_, AppState>,
+    name: String,
+    unit_id: u8,
+    port_name: String,
+    baud_rate: u32,
+    parity: String,
+    data_bits: u8,
+    stop_bits: u8,
+) -> Result<String, String> {
+    if port_name.trim().is_empty() {
+        return Err("serial port name is required".into());
+    }
+
+    let mut runtime = state
+        .runtime
+        .lock()
+        .map_err(|_| "runtime lock poisoned".to_string())?;
+    Ok(add_rtu_slave_to_runtime(
+        &mut runtime,
+        name,
+        unit_id,
+        port_name,
+        baud_rate,
+        parity,
+        data_bits,
+        stop_bits,
+    ))
+}
+
+#[tauri::command]
 pub fn get_slave_count(state: State<'_, AppState>) -> Result<usize, String> {
     let runtime = state
         .runtime
@@ -37,10 +408,426 @@ pub fn get_slave_count(state: State<'_, AppState>) -> Result<usize, String> {
     Ok(runtime.slave_count())
 }
 
+#[tauri::command]
+pub fn list_slaves(state: State<'_, AppState>) -> Result<Vec<SlaveSummary>, String> {
+    let runtime = state
+        .runtime
+        .lock()
+        .map_err(|_| "runtime lock poisoned".to_string())?;
+    let running_ids = running_ids(&state)?;
+    Ok(summarize_slaves(&runtime, &running_ids))
+}
+
+#[tauri::command]
+pub fn get_traffic_log_info(state: State<'_, AppState>) -> Result<TrafficLogInfo, String> {
+    Ok(TrafficLogInfo {
+        enabled: true,
+        path: state.traffic_log.current_path().display().to_string(),
+    })
+}
+
+#[tauri::command]
+pub fn save_project(
+    state: State<'_, AppState>,
+    path: String,
+    name: String,
+) -> Result<ProjectIoResult, String> {
+    let runtime = state
+        .runtime
+        .lock()
+        .map_err(|_| "runtime lock poisoned".to_string())?;
+    save_runtime_project(&runtime, path, name)
+}
+
+#[tauri::command]
+pub fn open_project(state: State<'_, AppState>, path: String) -> Result<ProjectIoResult, String> {
+    let running = {
+        let mut running = state
+            .running_slaves
+            .lock()
+            .map_err(|_| "running slave lock poisoned".to_string())?;
+        running
+            .drain()
+            .map(|(_, running)| running)
+            .collect::<Vec<_>>()
+    };
+    for running in running {
+        running.stop();
+    }
+
+    let result = {
+        let mut runtime = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime lock poisoned".to_string())?;
+        load_runtime_project(&mut runtime, path)
+    }?;
+
+    if let Ok(mut traffic) = state.traffic_events.lock() {
+        traffic.clear();
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn start_slave(state: State<'_, AppState>, id: String) -> Result<SlaveControlResult, String> {
+    let slave_id = parse_slave_id(&id)?;
+    let slave = {
+        let runtime = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime lock poisoned".to_string())?;
+        runtime
+            .slaves()
+            .iter()
+            .find(|slave| slave.config.id == slave_id)
+            .cloned()
+            .ok_or_else(|| format!("slave {id} not found"))?
+    };
+
+    let mut running = state
+        .running_slaves
+        .lock()
+        .map_err(|_| "running slave lock poisoned".to_string())?;
+    if running.contains_key(&slave_id) {
+        return Ok(SlaveControlResult {
+            id,
+            status: "Running".into(),
+            message: format!("{} is already running.", slave.config.name),
+        });
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_thread = Arc::clone(&stop);
+    let slave_name = slave.config.name.clone();
+    let unit_id = slave.config.unit_id;
+
+    let (handle, message) = match &slave.config.transport {
+        TransportConfig::Rtu {
+            port_name,
+            baud_rate,
+            parity,
+            data_bits,
+            stop_bits,
+        } => {
+            let settings =
+                RtuSerialSettings::new(port_name, *baud_rate, parity, *data_bits, *stop_bits)
+                    .map_err(|error| error.to_string())?;
+            let port = open_rtu_port(&settings).map_err(|error| {
+                format!(
+                    "failed to open {} at {} baud: {error}",
+                    settings.port_name, settings.baud_rate
+                )
+            })?;
+            let traffic_events = Arc::clone(&state.traffic_events);
+            let traffic_log = Arc::clone(&state.traffic_log);
+            let store = Arc::clone(&slave.store);
+            let display_name = slave.config.name.clone();
+            let traffic_callback: SerialTrafficCallback = Arc::new(move |event| {
+                let traffic_event = TrafficEvent {
+                    id: Uuid::new_v4(),
+                    at: Utc::now(),
+                    slave_id,
+                    unit_id: event.unit_id,
+                    function_code: event.function_code,
+                    request_hex: bytes_to_hex(&event.request),
+                    response_hex: bytes_to_hex(&event.response),
+                    elapsed_ms: event.elapsed_ms,
+                    status: serial_traffic_status(event.status),
+                };
+                record_traffic_event(&traffic_events, &traffic_log, traffic_event);
+            });
+            let thread_name = format!("rtu-slave-{slave_id}");
+            let handle = thread::Builder::new()
+                .name(thread_name)
+                .spawn(move || {
+                    if let Err(error) = run_rtu_slave_with_port_and_traffic(
+                        port,
+                        unit_id,
+                        store,
+                        stop_for_thread,
+                        Some(traffic_callback),
+                    ) {
+                        eprintln!("RTU slave {slave_name} stopped with error: {error}");
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+            (
+                handle,
+                format!("{display_name} running on {}.", settings.port_name),
+            )
+        }
+        TransportConfig::Tcp { bind, port } => {
+            let endpoint = format!("{bind}:{port}");
+            std::net::TcpListener::bind(&endpoint)
+                .map_err(|error| format!("failed to bind {endpoint}: {error}"))?;
+            let bind = endpoint.clone();
+            let store = Arc::clone(&slave.store);
+            let display_name = slave.config.name.clone();
+            let traffic_events = Arc::clone(&state.traffic_events);
+            let traffic_log = Arc::clone(&state.traffic_log);
+            let traffic_callback: TcpTrafficCallback = Arc::new(move |event| {
+                let traffic_event = TrafficEvent {
+                    id: Uuid::new_v4(),
+                    at: Utc::now(),
+                    slave_id,
+                    unit_id: event.unit_id,
+                    function_code: event.function_code,
+                    request_hex: bytes_to_hex(&event.request),
+                    response_hex: bytes_to_hex(&event.response),
+                    elapsed_ms: event.elapsed_ms,
+                    status: tcp_traffic_status(event.status),
+                };
+                record_traffic_event(&traffic_events, &traffic_log, traffic_event);
+            });
+            let thread_name = format!("tcp-slave-{slave_id}");
+            let handle = thread::Builder::new()
+                .name(thread_name)
+                .spawn(move || {
+                    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        eprintln!("TCP slave {slave_name} failed to create tokio runtime");
+                        return;
+                    };
+                    if let Err(error) = runtime.block_on(run_tcp_slave_with_traffic(
+                        &bind,
+                        unit_id,
+                        store,
+                        stop_for_thread,
+                        Some(traffic_callback),
+                    )) {
+                        eprintln!("TCP slave {slave_name} stopped with error: {error}");
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+            (handle, format!("{display_name} running on {endpoint}."))
+        }
+    };
+
+    running.insert(slave_id, crate::state::RunningSlave::new(stop, handle));
+
+    Ok(SlaveControlResult {
+        id,
+        status: "Running".into(),
+        message,
+    })
+}
+
+#[tauri::command]
+pub fn stop_slave(state: State<'_, AppState>, id: String) -> Result<SlaveControlResult, String> {
+    let slave_id = parse_slave_id(&id)?;
+    let running = {
+        let mut running = state
+            .running_slaves
+            .lock()
+            .map_err(|_| "running slave lock poisoned".to_string())?;
+        running.remove(&slave_id)
+    };
+
+    if let Some(running) = running {
+        running.stop();
+    }
+
+    Ok(SlaveControlResult {
+        id,
+        status: "Stopped".into(),
+        message: "Slave stopped.".into(),
+    })
+}
+
+#[tauri::command]
+pub fn read_holding_registers(
+    state: State<'_, AppState>,
+    id: String,
+    start: u16,
+    quantity: u16,
+) -> Result<Vec<RegisterValueSummary>, String> {
+    let slave_id = parse_slave_id(&id)?;
+    let store = {
+        let runtime = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime lock poisoned".to_string())?;
+        runtime
+            .slaves()
+            .iter()
+            .find(|slave| slave.config.id == slave_id)
+            .map(|slave| Arc::clone(&slave.store))
+            .ok_or_else(|| format!("slave {id} not found"))?
+    };
+    let store = store
+        .lock()
+        .map_err(|_| "register store lock poisoned".to_string())?;
+    read_holding_register_values(&store, start, quantity)
+        .map_err(|error| error.to_string())
+        .map(|values| {
+            values
+                .into_iter()
+                .enumerate()
+                .map(|(offset, value)| RegisterValueSummary {
+                    address: start + offset as u16,
+                    value,
+                })
+                .collect()
+        })
+}
+
+#[tauri::command]
+pub fn read_data_area(
+    state: State<'_, AppState>,
+    id: String,
+    area: String,
+    start: u16,
+    quantity: u16,
+) -> Result<Vec<DataValueSummary>, String> {
+    if quantity == 0 || quantity > 200 {
+        return Err("quantity must be between 1 and 200".into());
+    }
+    let area = parse_data_area(&area)?;
+    let slave_id = parse_slave_id(&id)?;
+    let store = {
+        let runtime = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime lock poisoned".to_string())?;
+        runtime
+            .slaves()
+            .iter()
+            .find(|slave| slave.config.id == slave_id)
+            .map(|slave| Arc::clone(&slave.store))
+            .ok_or_else(|| format!("slave {id} not found"))?
+    };
+    let store = store
+        .lock()
+        .map_err(|_| "register store lock poisoned".to_string())?;
+    Ok(read_area_values(&store, area, start, quantity))
+}
+
+#[tauri::command]
+pub fn write_data_value(
+    state: State<'_, AppState>,
+    id: String,
+    area: String,
+    address: u16,
+    value: u16,
+) -> Result<DataValueSummary, String> {
+    let area = parse_data_area(&area)?;
+    let slave_id = parse_slave_id(&id)?;
+    let store = {
+        let runtime = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime lock poisoned".to_string())?;
+        runtime
+            .slaves()
+            .iter()
+            .find(|slave| slave.config.id == slave_id)
+            .map(|slave| Arc::clone(&slave.store))
+            .ok_or_else(|| format!("slave {id} not found"))?
+    };
+    let mut store = store
+        .lock()
+        .map_err(|_| "register store lock poisoned".to_string())?;
+    let ok = match area {
+        DataArea::Coils | DataArea::DiscreteInputs => store.set_bit(area, address, value != 0),
+        DataArea::InputRegisters | DataArea::HoldingRegisters => {
+            store.set_register(area, address, value)
+        }
+    };
+    if !ok {
+        return Err("data area write failed".into());
+    }
+
+    Ok(DataValueSummary { address, value })
+}
+
+#[tauri::command]
+pub fn list_traffic_events(
+    state: State<'_, AppState>,
+    id: Option<String>,
+) -> Result<Vec<TrafficEventSummary>, String> {
+    let filter_id = id.as_deref().map(parse_slave_id).transpose()?;
+    let slave_names: HashMap<Uuid, String> = {
+        let runtime = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime lock poisoned".to_string())?;
+        runtime
+            .slaves()
+            .iter()
+            .map(|slave| (slave.config.id, slave.config.name.clone()))
+            .collect()
+    };
+    let events = state
+        .traffic_events
+        .lock()
+        .map_err(|_| "traffic event lock poisoned".to_string())?;
+
+    Ok(events
+        .iter()
+        .rev()
+        .filter(|event| filter_id.map_or(true, |id| id == event.slave_id))
+        .take(200)
+        .map(|event| TrafficEventSummary {
+            id: event.id.to_string(),
+            at: event.at.format("%H:%M:%S").to_string(),
+            slave_id: event.slave_id.to_string(),
+            slave_name: slave_names
+                .get(&event.slave_id)
+                .cloned()
+                .unwrap_or_else(|| "RTU Slave".into()),
+            unit_id: event.unit_id,
+            function_code: function_label(event.function_code),
+            request_hex: event.request_hex.clone(),
+            response_hex: event.response_hex.clone(),
+            status: traffic_status_label(&event.status),
+            elapsed_ms: event.elapsed_ms,
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub fn list_serial_ports() -> Result<Vec<SerialPortSummary>, String> {
+    serialport::available_ports()
+        .map(|ports| {
+            ports
+                .into_iter()
+                .map(|port| SerialPortSummary {
+                    port_name: port.port_name,
+                    port_type: format!("{:?}", port.port_type),
+                })
+                .collect()
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn test_rtu_port(port_name: String, baud_rate: u32) -> Result<String, String> {
+    if port_name.trim().is_empty() {
+        return Err("serial port name is required".into());
+    }
+
+    serialport::new(port_name.trim(), baud_rate)
+        .timeout(Duration::from_millis(250))
+        .open()
+        .map(|_| format!("Opened {} at {} baud", port_name.trim(), baud_rate))
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::add_tcp_slave_to_runtime;
+    use super::{
+        RegisterValueSummary, add_rtu_slave_to_runtime, add_tcp_slave_to_runtime,
+        initial_values_from_store, load_runtime_project, read_area_values,
+        read_holding_register_values, save_runtime_project, summarize_slaves,
+    };
+    use modbus_core::types::DataArea;
     use simulation_engine::runtime::SimulationRuntime;
+    use std::{collections::HashSet, fs, path::PathBuf};
+    use uuid::Uuid;
 
     #[test]
     fn add_tcp_slave_to_runtime_returns_id_and_increments_count() {
@@ -50,5 +837,183 @@ mod tests {
 
         assert!(!id.is_empty());
         assert_eq!(runtime.slave_count(), 1);
+    }
+
+    #[test]
+    fn add_rtu_slave_to_runtime_returns_id_and_summary() {
+        let mut runtime = SimulationRuntime::new();
+
+        let id = add_rtu_slave_to_runtime(
+            &mut runtime,
+            "Meter simulator".into(),
+            2,
+            "COM4".into(),
+            19200,
+            "None".into(),
+            8,
+            1,
+        );
+        let summaries = summarize_slaves(&runtime, &HashSet::new());
+
+        assert!(!id.is_empty());
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].transport, "rtu");
+        assert_eq!(summaries[0].endpoint, "COM4 @ 19200");
+        assert_eq!(summaries[0].status, "Stopped");
+    }
+
+    #[test]
+    fn summarize_slaves_marks_running_ids() {
+        let mut runtime = SimulationRuntime::new();
+        let id = add_tcp_slave_to_runtime(&mut runtime, "PLC simulator".into(), 1, 1502);
+        let running_ids = HashSet::from([Uuid::parse_str(&id).unwrap()]);
+
+        let summaries = summarize_slaves(&runtime, &running_ids);
+
+        assert_eq!(summaries[0].status, "Running");
+    }
+
+    #[test]
+    fn reads_register_values_from_shared_slave_store() {
+        let mut runtime = SimulationRuntime::new();
+        let id = add_rtu_slave_to_runtime(
+            &mut runtime,
+            "RTU Slave".into(),
+            1,
+            "COM5".into(),
+            115200,
+            "None".into(),
+            8,
+            1,
+        );
+        let slave = runtime.slaves().first().unwrap();
+        slave
+            .store
+            .lock()
+            .unwrap()
+            .write_register(DataArea::HoldingRegisters, 0, 3);
+
+        let store = slave.store.lock().unwrap();
+        let values = read_holding_register_values(&store, 0, 2).unwrap();
+
+        assert_eq!(Uuid::parse_str(&id).unwrap(), slave.config.id);
+        assert_eq!(
+            values
+                .into_iter()
+                .enumerate()
+                .map(|(offset, value)| RegisterValueSummary {
+                    address: offset as u16,
+                    value,
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                RegisterValueSummary {
+                    address: 0,
+                    value: 3
+                },
+                RegisterValueSummary {
+                    address: 1,
+                    value: 0
+                },
+            ],
+        );
+    }
+
+    fn temp_project_path(stem: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("modbus-{stem}-{}.mbsim", Uuid::new_v4()))
+    }
+
+    #[test]
+    fn saves_and_loads_runtime_project_package() {
+        let path = temp_project_path("project-roundtrip");
+        let mut runtime = SimulationRuntime::new();
+        add_rtu_slave_to_runtime(
+            &mut runtime,
+            "Pump RTU".into(),
+            1,
+            "COM5".into(),
+            115200,
+            "None".into(),
+            8,
+            1,
+        );
+
+        let saved = save_runtime_project(&runtime, &path, "Pump bench".into()).unwrap();
+        let mut loaded_runtime = SimulationRuntime::new();
+        let loaded = load_runtime_project(&mut loaded_runtime, &path).unwrap();
+
+        assert_eq!(saved.name, "Pump bench");
+        assert_eq!(saved.slave_count, 1);
+        assert_eq!(loaded.name, "Pump bench");
+        assert_eq!(loaded_runtime.slave_count(), 1);
+        assert_eq!(loaded_runtime.slaves()[0].config.name, "Pump RTU");
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn snapshots_all_data_areas_from_store() {
+        let mut runtime = SimulationRuntime::new();
+        add_rtu_slave_to_runtime(
+            &mut runtime,
+            "Pump RTU".into(),
+            1,
+            "COM5".into(),
+            115200,
+            "None".into(),
+            8,
+            1,
+        );
+        let mut store = runtime.slaves()[0].store.lock().unwrap();
+        store.set_bit(DataArea::Coils, 1, true);
+        store.set_bit(DataArea::DiscreteInputs, 2, true);
+        store.set_register(DataArea::InputRegisters, 3, 30);
+        store.set_register(DataArea::HoldingRegisters, 4, 40);
+
+        let initial_values = initial_values_from_store(&store);
+
+        assert_eq!(initial_values.coils[0].address, 1);
+        assert_eq!(initial_values.discrete_inputs[0].address, 2);
+        assert_eq!(initial_values.input_registers[0].value, 30);
+        assert_eq!(initial_values.holding_registers[0].value, 40);
+    }
+
+    #[test]
+    fn reads_area_values_from_store() {
+        let mut runtime = SimulationRuntime::new();
+        add_rtu_slave_to_runtime(
+            &mut runtime,
+            "Pump RTU".into(),
+            1,
+            "COM5".into(),
+            115200,
+            "None".into(),
+            8,
+            1,
+        );
+        let mut store = runtime.slaves()[0].store.lock().unwrap();
+        store.set_bit(DataArea::Coils, 0, true);
+        store.set_register(DataArea::InputRegisters, 1, 22);
+
+        assert_eq!(
+            read_area_values(&store, DataArea::Coils, 0, 2),
+            vec![
+                super::DataValueSummary {
+                    address: 0,
+                    value: 1
+                },
+                super::DataValueSummary {
+                    address: 1,
+                    value: 0
+                }
+            ]
+        );
+        assert_eq!(
+            read_area_values(&store, DataArea::InputRegisters, 1, 1),
+            vec![super::DataValueSummary {
+                address: 1,
+                value: 22
+            }]
+        );
     }
 }

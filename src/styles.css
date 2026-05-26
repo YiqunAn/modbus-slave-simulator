@@ -47,6 +47,12 @@ button:hover {
   border-color: #aebdcc;
 }
 
+button:disabled {
+  color: #8a98a8;
+  cursor: not-allowed;
+  background: #eef2f6;
+}
+
 button:focus-visible {
   outline: 2px solid #2f7dcc;
   outline-offset: 2px;
@@ -56,7 +62,7 @@ button:focus-visible {
   height: 100vh;
   min-height: 0;
   display: grid;
-  grid-template-rows: 44px minmax(0, 1fr) 180px;
+  grid-template-rows: 44px minmax(0, 1fr) 180px 28px;
   overflow: hidden;
   background: #f5f7f9;
 }
@@ -72,6 +78,32 @@ button:focus-visible {
 
 .toolbar button {
   padding: 0;
+}
+
+.toolbar-spacer {
+  flex: 1 1 auto;
+}
+
+.language-switch select {
+  height: 32px;
+  border: 1px solid #cbd5df;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #17202a;
+  font: inherit;
+  font-size: 13px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .toolbar-divider {
@@ -112,9 +144,19 @@ button:focus-visible {
 .slave-item {
   width: 100%;
   justify-content: flex-start;
+  align-items: flex-start;
+  flex-direction: column;
+  height: auto;
   margin-bottom: 8px;
-  padding: 0 10px;
-  white-space: nowrap;
+  padding: 8px 10px;
+  white-space: normal;
+  line-height: 1.25;
+}
+
+.slave-item small {
+  margin-top: 4px;
+  color: #607284;
+  font-size: 11px;
 }
 
 .slave-item.active {
@@ -126,7 +168,7 @@ button:focus-visible {
   min-width: 0;
   min-height: 0;
   display: grid;
-  grid-template-rows: 42px minmax(0, 1fr);
+  grid-template-rows: 42px 38px minmax(0, 1fr);
   background: #f9fbfd;
 }
 
@@ -156,6 +198,50 @@ button:focus-visible {
 
 .tab-add {
   padding: 0;
+}
+
+.tab-placeholder,
+.empty-state,
+.empty-workspace {
+  color: #6a7b8c;
+  font-size: 13px;
+}
+
+.data-area-tabs {
+  min-width: 0;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 5px 8px;
+  border-bottom: 1px solid #d6dde5;
+  overflow-x: auto;
+  background: #ffffff;
+}
+
+.data-area-tabs button {
+  min-width: 0;
+  height: 28px;
+  padding: 0 10px;
+  white-space: nowrap;
+}
+
+.data-area-tabs button.active {
+  border-color: #2f7dcc;
+  background: #eaf4ff;
+  color: #174f85;
+  font-weight: 700;
+}
+
+.empty-state {
+  margin: 0;
+}
+
+.empty-workspace {
+  height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  text-align: center;
 }
 
 .register-panel {
@@ -218,6 +304,43 @@ button:focus-visible {
 
 .register-grid-row:nth-child(even) td {
   background: #fbfdff;
+}
+
+.register-grid-boolean {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 96px;
+}
+
+.register-grid-boolean input {
+  width: 16px;
+  height: 16px;
+  accent-color: #2f7dcc;
+}
+
+.register-grid-number {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.register-grid-number input {
+  width: 96px;
+  height: 26px;
+  border: 1px solid #cbd5df;
+  border-radius: 6px;
+  padding: 0 8px;
+  background: #ffffff;
+  color: #17202a;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.register-grid-number span {
+  min-width: 72px;
+  color: #5c6c7c;
 }
 
 .inspector-pane {
@@ -292,7 +415,7 @@ button:focus-visible {
   flex: 1 1 280px;
   width: 100%;
   min-width: 0;
-  max-width: 420px;
+  max-width: 360px;
   height: 28px;
   border: 1px solid #cbd5df;
   border-radius: 6px;
@@ -300,6 +423,16 @@ button:focus-visible {
   background: #ffffff;
   color: #17202a;
   font: inherit;
+}
+
+.traffic-log-path {
+  min-width: 0;
+  max-width: 520px;
+  color: #607284;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .traffic-log-toolbar input:focus-visible {
@@ -316,7 +449,7 @@ button:focus-visible {
 
 .traffic-log-table table {
   width: 100%;
-  min-width: 620px;
+  min-width: 1120px;
   border-collapse: collapse;
   table-layout: fixed;
 }
@@ -346,6 +479,167 @@ button:focus-visible {
   background: #ffffff;
 }
 
+.traffic-frame {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  color: #24313f;
+  font-family: "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status-bar {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: 0 12px;
+  border-top: 1px solid #d6dde5;
+  background: #eef3f7;
+  color: #3c4856;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(23, 32, 42, 0.28);
+}
+
+.modal-panel,
+.import-dialog {
+  width: min(560px, 100%);
+  max-height: min(760px, calc(100vh - 48px));
+  overflow: auto;
+  border: 1px solid #cbd5df;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #17202a;
+  box-shadow: 0 18px 48px rgba(23, 32, 42, 0.22);
+}
+
+.modal-panel {
+  padding: 16px;
+}
+
+.modal-header,
+.modal-footer,
+.serial-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.modal-header {
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.modal-header h2,
+.import-dialog h2 {
+  margin: 0;
+  font-size: 18px;
+  line-height: 1.2;
+}
+
+.modal-footer {
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+
+.segmented-control {
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 14px;
+  border: 1px solid #d6dde5;
+  border-radius: 8px;
+  background: #f5f7f9;
+}
+
+.segmented-control button {
+  min-width: 104px;
+  padding: 0 12px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.segmented-control button.active {
+  border-color: #2f7dcc;
+  background: #ffffff;
+  color: #174f85;
+  font-weight: 700;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.field-stack {
+  display: grid;
+  gap: 10px;
+}
+
+.form-grid label {
+  display: grid;
+  gap: 6px;
+  color: #3c4856;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.form-grid input,
+.form-grid select {
+  width: 100%;
+  height: 34px;
+  border: 1px solid #cbd5df;
+  border-radius: 6px;
+  padding: 0 10px;
+  background: #ffffff;
+  color: #17202a;
+  font: inherit;
+  font-weight: 400;
+}
+
+.form-grid input:focus-visible,
+.form-grid select:focus-visible {
+  outline: 2px solid #2f7dcc;
+  outline-offset: 2px;
+}
+
+.serial-actions {
+  grid-column: 1 / -1;
+}
+
+.serial-actions button,
+.modal-footer button,
+.modal-header button,
+.import-dialog button {
+  padding: 0 12px;
+}
+
+.import-dialog {
+  position: fixed;
+  inset: 80px auto auto 50%;
+  z-index: 11;
+  transform: translateX(-50%);
+  padding: 16px;
+}
+
+.import-dialog::backdrop {
+  background: rgba(23, 32, 42, 0.28);
+}
+
 @media (max-width: 760px) {
   body {
     overflow: auto;
@@ -354,7 +648,7 @@ button:focus-visible {
   .app-shell {
     height: auto;
     min-height: 100vh;
-    grid-template-rows: 44px auto 160px;
+    grid-template-rows: 44px auto 160px 28px;
     overflow-y: auto;
   }
 
@@ -391,5 +685,14 @@ button:focus-visible {
 
   .traffic-log-toolbar input {
     flex-basis: 0;
+  }
+
+  .modal-backdrop {
+    padding: 12px;
+    place-items: start center;
+  }
+
+  .form-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

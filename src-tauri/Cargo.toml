@@ -9,11 +9,17 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
+modbus-core = { path = "../crates/modbus-core" }
 project-format = { path = "../crates/project-format" }
 serde.workspace = true
 serde_json.workspace = true
+serialport.workspace = true
 simulation-engine = { path = "../crates/simulation-engine" }
 tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
 thiserror.workspace = true
 tokio.workspace = true
+transport-serial = { path = "../crates/transport-serial" }
+transport-tcp = { path = "../crates/transport-tcp" }
 uuid.workspace = true
