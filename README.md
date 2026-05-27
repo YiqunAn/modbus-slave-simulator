@@ -9,6 +9,17 @@ long-running, or cross-platform validation. It is not presented as
 production-stable software yet, and feedback, bug reports, compatibility notes,
 and feature suggestions are very welcome.
 
+## Latest Release
+
+**v0.2.0** adds configurable data rules, range mapping, lightweight formulas,
+fault simulation, project save/open, rule import/export, detailed RX/TX traffic
+logging, automatic local traffic logs, bilingual UI copy, and a lighter startup
+presentation. See [CHANGELOG.md](CHANGELOG.md) for details.
+
+This release is still a preview. Please validate it against your own Modbus
+masters, serial drivers, virtual ports, and devices before using it in important
+workflows.
+
 ## English
 
 ### What It Is
@@ -217,6 +228,15 @@ especially helpful when reporting communication problems.
 状态：开源预览版。这个项目适合本地测试和早期反馈，但还没有经过完整的协议一致性、
 硬件、长时间运行和跨平台验证。目前不把它标称为生产稳定版。非常欢迎通过 GitHub
 Issues 提交 bug、设备兼容性反馈、协议边界情况和功能建议。
+
+## 最新版本
+
+**v0.2.0** 新增可配置数据规则、范围映射、轻量公式、故障模拟、项目保存/打开、
+规则导入/导出、RX/TX 通讯日志、本地自动日志保存、中英双语界面文案，以及更轻的
+启动展示。详细内容见 [CHANGELOG.md](CHANGELOG.md)。
+
+这个版本仍然是预览版。请先结合自己的 Modbus 主站、串口驱动、虚拟串口和实际设备
+进行验证，再用于重要工作流。
 
 ### 项目定位
 
