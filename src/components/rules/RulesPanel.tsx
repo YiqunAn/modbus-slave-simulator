@@ -37,10 +37,7 @@ export function RulesPanel({
   const canUseRules = Boolean(selectedSlave && isDesktopApiAvailable);
   const selectedSlaveId = selectedSlave?.id;
   const selectedSlaveIdRef = useRef<string | undefined>(selectedSlaveId);
-
-  useEffect(() => {
-    selectedSlaveIdRef.current = selectedSlaveId;
-  }, [selectedSlaveId]);
+  selectedSlaveIdRef.current = selectedSlaveId;
 
   const ruleCountLabel = useMemo(
     () => labels.ruleCount(rules.length),
@@ -109,6 +106,14 @@ export function RulesPanel({
         }
         return;
       }
+      if (
+        !ruleMutationBelongsToSelectedSlave(
+          mutationSlaveId,
+          selectedSlaveIdRef.current,
+        )
+      ) {
+        return;
+      }
       const result = await exportRules(mutationSlaveId, path);
       if (
         !ruleMutationBelongsToSelectedSlave(
@@ -148,35 +153,30 @@ export function RulesPanel({
 
     setIsTransferring(true);
     try {
-      const path = await openFileDialog({
-        title: labels.importTitle,
-        multiple: false,
-        filters: [{ name: labels.rulesFilterName, extensions: ["json"] }],
+      await runRuleImportFlow({
+        getCurrentSlaveId: () => selectedSlaveIdRef.current,
+        importRulesForSlave: importRules,
+        labels,
+        mergeIntoRules: (imported) =>
+          setRules((current) => mergeRuleSummaries(current, imported)),
+        onStatus,
+        openRulesFile: () =>
+          openFileDialog({
+            title: labels.importTitle,
+            multiple: false,
+            filters: [{ name: labels.rulesFilterName, extensions: ["json"] }],
+          }),
+        refreshRules,
+        slaveId: mutationSlaveId,
       });
-      if (typeof path !== "string") {
-        if (
-          ruleMutationBelongsToSelectedSlave(
-            mutationSlaveId,
-            selectedSlaveIdRef.current,
-          )
-        ) {
-          onStatus(labels.importCanceled);
-        }
-        return;
-      }
-      const imported = await importRules(mutationSlaveId, path);
       if (
-        !ruleMutationBelongsToSelectedSlave(
+        ruleMutationBelongsToSelectedSlave(
           mutationSlaveId,
           selectedSlaveIdRef.current,
         )
       ) {
-        return;
+        setDraft(undefined);
       }
-      setRules((current) => mergeRuleSummaries(current, imported));
-      setDraft(undefined);
-      onStatus(labels.importedStatus(imported.length, path));
-      void refreshRules(mutationSlaveId);
     } catch (error) {
       if (
         ruleMutationBelongsToSelectedSlave(
@@ -478,6 +478,50 @@ export function ruleMutationBelongsToSelectedSlave(
 
 export function rulePayloadFromDraft(draft: SimulationRule): SimulationRule {
   return { ...draft, name: draft.name.trim() };
+}
+
+type RuleImportFlowOptions = {
+  getCurrentSlaveId: () => string | undefined;
+  importRulesForSlave: (
+    slaveId: string,
+    path: string,
+  ) => Promise<RuleSummary[]>;
+  labels: Messages["rules"];
+  mergeIntoRules: (imported: RuleSummary[]) => void;
+  onStatus: (message: string) => void;
+  openRulesFile: () => Promise<string | string[] | null>;
+  refreshRules: (slaveId: string) => Promise<void>;
+  slaveId: string;
+};
+
+export async function runRuleImportFlow({
+  getCurrentSlaveId,
+  importRulesForSlave,
+  labels,
+  mergeIntoRules,
+  onStatus,
+  openRulesFile,
+  refreshRules,
+  slaveId,
+}: RuleImportFlowOptions) {
+  const path = await openRulesFile();
+  if (typeof path !== "string") {
+    if (ruleMutationBelongsToSelectedSlave(slaveId, getCurrentSlaveId())) {
+      onStatus(labels.importCanceled);
+    }
+    return;
+  }
+
+  if (!ruleMutationBelongsToSelectedSlave(slaveId, getCurrentSlaveId())) {
+    return;
+  }
+  const imported = await importRulesForSlave(slaveId, path);
+  if (!ruleMutationBelongsToSelectedSlave(slaveId, getCurrentSlaveId())) {
+    return;
+  }
+  mergeIntoRules(imported);
+  onStatus(labels.importedStatus(imported.length, path));
+  void refreshRules(slaveId);
 }
 
 export function mergeRuleSummaries(

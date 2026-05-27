@@ -296,14 +296,21 @@ fn validate_imported_rules(rules: &[SimulationRule]) -> Result<(), String> {
     Ok(())
 }
 
-fn export_rules_from_runtime(
+fn snapshot_rules_from_runtime(
     runtime: &SimulationRuntime,
     id: Uuid,
-    path: impl AsRef<Path>,
-) -> Result<ProjectIoResult, String> {
+) -> Result<(String, Vec<SimulationRule>), String> {
     let slave = runtime
         .get_slave(id)
         .ok_or_else(|| format!("slave {id} not found"))?;
+    Ok((slave.config.name.clone(), slave.config.rules.clone()))
+}
+
+fn export_rules_to_path(
+    slave_name: String,
+    rules: Vec<SimulationRule>,
+    path: impl AsRef<Path>,
+) -> Result<ProjectIoResult, String> {
     let path = path.as_ref().to_path_buf();
     if let Some(parent) = path
         .parent()
@@ -311,14 +318,14 @@ fn export_rules_from_runtime(
     {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let json =
-        serde_json::to_string_pretty(&slave.config.rules).map_err(|error| error.to_string())?;
+    let rule_count = rules.len();
+    let json = serde_json::to_string_pretty(&rules).map_err(|error| error.to_string())?;
     fs::write(&path, json).map_err(|error| error.to_string())?;
 
     Ok(ProjectIoResult {
         path: path.display().to_string(),
-        name: slave.config.name.clone(),
-        slave_count: slave.config.rules.len(),
+        name: slave_name,
+        slave_count: rule_count,
     })
 }
 
@@ -1116,7 +1123,9 @@ pub fn export_rules(
         .runtime
         .lock()
         .map_err(|_| "runtime lock poisoned".to_string())?;
-    export_rules_from_runtime(&runtime, slave_id, path)
+    let (slave_name, rules) = snapshot_rules_from_runtime(&runtime, slave_id)?;
+    drop(runtime);
+    export_rules_to_path(slave_name, rules, path)
 }
 
 #[tauri::command]
@@ -1564,10 +1573,11 @@ mod tests {
     use super::{
         RegisterValueSummary, add_rtu_slave_to_runtime, add_tcp_slave_to_runtime,
         apply_interval_rules_for_slave, apply_read_data_rules, apply_slave_start_rules_to_store,
-        apply_write_data_rules, export_rules_from_runtime, import_rules_from_path,
+        apply_write_data_rules, export_rules_to_path, import_rules_from_path,
         import_rules_into_runtime, initial_values_from_store, insert_running_slave_or_stop,
         load_runtime_project, read_area_values, read_holding_register_values, save_runtime_project,
-        start_slave_inner, summarize_rule, summarize_slaves, upsert_rule_in_runtime,
+        snapshot_rules_from_runtime, start_slave_inner, summarize_rule, summarize_slaves,
+        upsert_rule_in_runtime,
     };
     use crate::state::AppState;
     use modbus_core::types::DataArea;
@@ -2079,7 +2089,8 @@ mod tests {
         ));
         let rule = sample_increment_rule();
         upsert_rule_in_runtime(&mut runtime, source_id, rule.clone()).unwrap();
-        export_rules_from_runtime(&runtime, source_id, &export_path).unwrap();
+        let (source_name, source_rules) = snapshot_rules_from_runtime(&runtime, source_id).unwrap();
+        export_rules_to_path(source_name, source_rules, &export_path).unwrap();
         let imported_rules = import_rules_from_path(&export_path).unwrap();
 
         let summaries = import_rules_into_runtime(&mut runtime, target_id, imported_rules).unwrap();

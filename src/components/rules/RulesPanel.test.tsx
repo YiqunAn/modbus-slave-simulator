@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { importRules, listRules } from "../../api/client";
 import type { RuleSummary, SimulationRule } from "../../api/types";
 import { messages } from "../../i18n";
 import { RuleEditor } from "./RuleEditor";
@@ -10,7 +11,25 @@ import {
   ruleLoadBelongsToSelectedSlave,
   ruleMutationBelongsToSelectedSlave,
   rulePayloadFromDraft,
+  runRuleImportFlow,
 } from "./RulesPanel";
+
+vi.mock("../../api/client", () => ({
+  deleteRule: vi.fn(),
+  exportRules: vi.fn(),
+  importRules: vi.fn(),
+  listRules: vi.fn(),
+  setRuleEnabled: vi.fn(),
+  upsertRule: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn(),
+  save: vi.fn(),
+}));
+
+const importRulesMock = vi.mocked(importRules);
+const listRulesMock = vi.mocked(listRules);
 
 const formulaRule: SimulationRule = {
   id: "rule-formula",
@@ -47,6 +66,11 @@ const faultRule: SimulationRule = {
   },
   action: { type: "fault", effect: { type: "delay", delayMs: 750 } },
 };
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  listRulesMock.mockResolvedValue([]);
+});
 
 describe("RulesPanel edit helpers", () => {
   it("edits the full backend rule and preserves matcher plus formula action in the save payload", () => {
@@ -168,6 +192,98 @@ describe("RulesPanel", () => {
     expect(markup).toContain(">Import</button>");
     expect(markup).toContain(">Export</button>");
     expect(markup).toContain(">New rule</button>");
+  });
+
+  it("imports rules through the dialog flow and merges them into the list", async () => {
+    const onStatus = vi.fn();
+    const existing = ruleSummaryFor(formulaRule, "HR[10..11]", "IR[20..21]");
+    const imported = ruleSummaryFor(
+      { ...faultRule, name: "Imported fault" },
+      null,
+      null,
+    );
+    const merged: RuleSummary[][] = [];
+    const refreshRules = vi.fn().mockResolvedValue(undefined);
+    importRulesMock.mockResolvedValue([imported]);
+
+    await runRuleImportFlow({
+      getCurrentSlaveId: () => "slave-1",
+      importRulesForSlave: importRulesMock,
+      labels: messages.en.rules,
+      mergeIntoRules: (incoming) =>
+        merged.push(mergeRuleSummaries([existing], incoming)),
+      onStatus,
+      openRulesFile: async () => "E:\\bench\\rules.json",
+      refreshRules,
+      slaveId: "slave-1",
+    });
+
+    expect(merged).toEqual([[existing, imported]]);
+    expect(onStatus).toHaveBeenCalledWith(
+      "Imported 1 rule(s) from E:\\bench\\rules.json.",
+    );
+    expect(importRulesMock).toHaveBeenCalledWith(
+      "slave-1",
+      "E:\\bench\\rules.json",
+    );
+    expect(refreshRules).toHaveBeenCalledWith("slave-1");
+  });
+
+  it("does not import rules if the selected slave changed before import starts", async () => {
+    const onStatus = vi.fn();
+    const mergeIntoRules = vi.fn();
+    const refreshRules = vi.fn().mockResolvedValue(undefined);
+
+    await runRuleImportFlow({
+      getCurrentSlaveId: () => "slave-2",
+      importRulesForSlave: importRulesMock,
+      labels: messages.en.rules,
+      mergeIntoRules,
+      onStatus,
+      openRulesFile: async () => "E:\\bench\\rules.json",
+      refreshRules,
+      slaveId: "slave-1",
+    });
+
+    expect(importRulesMock).not.toHaveBeenCalled();
+    expect(mergeIntoRules).not.toHaveBeenCalled();
+    expect(onStatus).not.toHaveBeenCalled();
+    expect(refreshRules).not.toHaveBeenCalled();
+  });
+
+  it("ignores imported rules if the selected slave changed before import returned", async () => {
+    const onStatus = vi.fn();
+    const imported = ruleSummaryFor(
+      { ...faultRule, name: "Imported fault" },
+      null,
+      null,
+    );
+    const mergeIntoRules = vi.fn();
+    const refreshRules = vi.fn().mockResolvedValue(undefined);
+    let currentSlaveId = "slave-1";
+    importRulesMock.mockImplementation(async () => {
+      currentSlaveId = "slave-2";
+      return [imported];
+    });
+
+    await runRuleImportFlow({
+      getCurrentSlaveId: () => currentSlaveId,
+      importRulesForSlave: importRulesMock,
+      labels: messages.en.rules,
+      mergeIntoRules,
+      onStatus,
+      openRulesFile: async () => "E:\\bench\\rules.json",
+      refreshRules,
+      slaveId: "slave-1",
+    });
+
+    expect(importRulesMock).toHaveBeenCalledWith(
+      "slave-1",
+      "E:\\bench\\rules.json",
+    );
+    expect(mergeIntoRules).not.toHaveBeenCalled();
+    expect(onStatus).not.toHaveBeenCalled();
+    expect(refreshRules).not.toHaveBeenCalled();
   });
 });
 
