@@ -10,7 +10,7 @@ import type {
 } from "../../api/types";
 import type { Messages } from "../../i18n";
 import {
-  createAction,
+  applyActionToRule,
   createFaultEffect,
   normalizeRuleForKind,
   updateRuleTrigger,
@@ -203,11 +203,12 @@ export function RuleEditor({
                 <select
                   value={rule.action.type === "fault" ? "fixed" : rule.action.type}
                   onChange={(event) =>
-                    update({
-                      action: createAction(
+                    onChange(
+                      applyActionToRule(
+                        rule,
                         event.currentTarget.value as RuleAction["type"],
                       ),
-                    })
+                    )
                   }
                 >
                   {actionTypes.map((action) => (

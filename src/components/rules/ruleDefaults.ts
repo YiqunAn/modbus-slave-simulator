@@ -44,7 +44,10 @@ export function normalizeRuleForKind(
         type: "value",
         target: getTargetRange(rule),
       },
-      action: isFaultAction(rule.action) ? { type: "fixed", value: 0 } : rule.action,
+      action:
+        isFaultAction(rule.action) || actionNeedsSource(rule.action)
+          ? { type: "fixed", value: 0 }
+          : rule.action,
     };
   }
 
@@ -71,6 +74,32 @@ export function normalizeRuleForKind(
         : { type: "noResponse" },
     },
   };
+}
+
+export function applyActionToRule(
+  rule: SimulationRule,
+  actionType: RuleAction["type"],
+): SimulationRule {
+  const action = createAction(actionType);
+  if (actionNeedsSource(action)) {
+    return {
+      ...normalizeRuleForKind(rule, "mapping"),
+      action,
+    };
+  }
+
+  return {
+    ...rule,
+    action,
+  };
+}
+
+function actionNeedsSource(action: RuleAction) {
+  return (
+    action.type === "copy" ||
+    action.type === "scaleOffset" ||
+    action.type === "formula"
+  );
 }
 
 function isFaultTrigger(trigger: RuleTrigger): boolean {
