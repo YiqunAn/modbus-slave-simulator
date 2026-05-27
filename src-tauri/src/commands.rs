@@ -1,4 +1,4 @@
-use crate::state::{AppState, TrafficLogStore};
+use crate::state::{AppState, RunningRuleSet, TrafficLogStore};
 use chrono::Utc;
 use modbus_core::{
     functions::read_holding_registers as read_holding_register_values, registers::RegisterStore,
@@ -26,7 +26,7 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -281,18 +281,67 @@ fn import_rules_into_runtime(
 
 fn validate_imported_rules(rules: &[SimulationRule]) -> Result<(), String> {
     let mut ids = HashSet::with_capacity(rules.len());
+    let mut errors = Vec::new();
     for rule in rules {
         if !ids.insert(rule.id) {
-            return Err(format!(
+            errors.push(format!(
                 "duplicate rule id {} in imported rules ({})",
                 rule.id, rule.name
             ));
         }
-        validate_rule(rule).map_err(|error| {
-            format!("invalid imported rule {} ({}): {error}", rule.name, rule.id)
-        })?;
+        if let Err(error) = validate_rule(rule) {
+            errors.push(format!(
+                "invalid imported rule {} ({}): {error}",
+                rule.name, rule.id
+            ));
+        }
     }
 
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn enabled_rules_for_slave(
+    runtime: &SimulationRuntime,
+    slave_id: Uuid,
+) -> Result<Vec<SimulationRule>, String> {
+    let slave = runtime
+        .get_slave(slave_id)
+        .ok_or_else(|| format!("slave {slave_id} not found"))?;
+    Ok(slave
+        .config
+        .rules
+        .iter()
+        .filter(|rule| rule.enabled)
+        .cloned()
+        .collect())
+}
+
+fn running_rule_set(rules: Vec<SimulationRule>) -> RunningRuleSet {
+    Arc::new(RwLock::new(rules))
+}
+
+fn read_running_rule_set(rules: &RunningRuleSet) -> Vec<SimulationRule> {
+    rules
+        .read()
+        .map(|rules| rules.clone())
+        .unwrap_or_else(|_| Vec::new())
+}
+
+fn sync_running_slave_rules(
+    running_slaves: &Mutex<HashMap<Uuid, crate::state::RunningSlave>>,
+    slave_id: Uuid,
+    rules: Vec<SimulationRule>,
+) -> Result<(), String> {
+    let running = running_slaves
+        .lock()
+        .map_err(|_| "running slave lock poisoned".to_string())?;
+    if let Some(slave) = running.get(&slave_id) {
+        slave.update_rules(rules)?;
+    }
     Ok(())
 }
 
@@ -552,40 +601,44 @@ fn write_value_from_request(request: &RuleRequestContext) -> Option<i64> {
     }
 }
 
-fn tcp_behavior_hooks(rules: Vec<SimulationRule>) -> TcpBehaviorHooks {
-    let request_rules = rules.clone();
+fn tcp_behavior_hooks(rules: RunningRuleSet) -> TcpBehaviorHooks {
+    let request_rules = Arc::clone(&rules);
     let response_rules = rules;
     TcpBehaviorHooks {
         request: Some(Arc::new(move |request, store| {
             let Some(rule_request) = tcp_rule_request_context(request) else {
                 return TcpRequestDecision::Continue;
             };
+            let request_rules = read_running_rule_set(&request_rules);
             apply_request_data_rules(&request_rules, &rule_request, store);
             apply_read_data_rules(&request_rules, &rule_request, store);
             tcp_request_decision(decide_fault_with_rule(&request_rules, &rule_request))
         })),
         response: Some(Arc::new(move |request, store, response_pdu| {
             if let Some(rule_request) = tcp_rule_request_context(request) {
+                let response_rules = read_running_rule_set(&response_rules);
                 apply_write_data_rules(&response_rules, &rule_request, response_pdu, store);
             }
         })),
     }
 }
 
-fn rtu_behavior_hooks(rules: Vec<SimulationRule>) -> RtuBehaviorHooks {
-    let request_rules = rules.clone();
+fn rtu_behavior_hooks(rules: RunningRuleSet) -> RtuBehaviorHooks {
+    let request_rules = Arc::clone(&rules);
     let response_rules = rules;
     RtuBehaviorHooks {
         request: Some(Arc::new(move |request, store| {
             let Some(rule_request) = rtu_rule_request_context(request) else {
                 return RtuRequestDecision::Continue;
             };
+            let request_rules = read_running_rule_set(&request_rules);
             apply_request_data_rules(&request_rules, &rule_request, store);
             apply_read_data_rules(&request_rules, &rule_request, store);
             rtu_request_decision(decide_fault_with_rule(&request_rules, &rule_request))
         })),
         response: Some(Arc::new(move |request, store, response_pdu| {
             if let Some(rule_request) = rtu_rule_request_context(request) {
+                let response_rules = read_running_rule_set(&response_rules);
                 apply_write_data_rules(&response_rules, &rule_request, response_pdu, store);
             }
         })),
@@ -1076,22 +1129,32 @@ pub fn upsert_rule(
     rule: SimulationRuleInput,
 ) -> Result<SimulationRuleSummary, String> {
     let slave_id = parse_slave_id(&id)?;
-    let mut runtime = state
-        .runtime
-        .lock()
-        .map_err(|_| "runtime lock poisoned".to_string())?;
-    upsert_rule_in_runtime(&mut runtime, slave_id, rule)
+    let (summary, enabled_rules) = {
+        let mut runtime = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime lock poisoned".to_string())?;
+        let summary = upsert_rule_in_runtime(&mut runtime, slave_id, rule)?;
+        let enabled_rules = enabled_rules_for_slave(&runtime, slave_id)?;
+        (summary, enabled_rules)
+    };
+    sync_running_slave_rules(&state.running_slaves, slave_id, enabled_rules)?;
+    Ok(summary)
 }
 
 #[tauri::command]
 pub fn delete_rule(state: State<'_, AppState>, id: String, rule_id: String) -> Result<(), String> {
     let slave_id = parse_slave_id(&id)?;
     let rule_id = parse_rule_id(&rule_id)?;
-    let mut runtime = state
-        .runtime
-        .lock()
-        .map_err(|_| "runtime lock poisoned".to_string())?;
-    runtime.delete_rule(slave_id, rule_id)
+    let enabled_rules = {
+        let mut runtime = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime lock poisoned".to_string())?;
+        runtime.delete_rule(slave_id, rule_id)?;
+        enabled_rules_for_slave(&runtime, slave_id)?
+    };
+    sync_running_slave_rules(&state.running_slaves, slave_id, enabled_rules)
 }
 
 #[tauri::command]
@@ -1103,13 +1166,19 @@ pub fn set_rule_enabled(
 ) -> Result<SimulationRuleSummary, String> {
     let slave_id = parse_slave_id(&id)?;
     let rule_id = parse_rule_id(&rule_id)?;
-    let mut runtime = state
-        .runtime
-        .lock()
-        .map_err(|_| "runtime lock poisoned".to_string())?;
-    runtime
-        .set_rule_enabled(slave_id, rule_id, enabled)
-        .map(|rule| summarize_rule(&rule))
+    let (summary, enabled_rules) = {
+        let mut runtime = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime lock poisoned".to_string())?;
+        let summary = runtime
+            .set_rule_enabled(slave_id, rule_id, enabled)
+            .map(|rule| summarize_rule(&rule))?;
+        let enabled_rules = enabled_rules_for_slave(&runtime, slave_id)?;
+        (summary, enabled_rules)
+    };
+    sync_running_slave_rules(&state.running_slaves, slave_id, enabled_rules)?;
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -1136,11 +1205,17 @@ pub fn import_rules(
 ) -> Result<Vec<SimulationRuleSummary>, String> {
     let slave_id = parse_slave_id(&id)?;
     let rules = import_rules_from_path(path)?;
-    let mut runtime = state
-        .runtime
-        .lock()
-        .map_err(|_| "runtime lock poisoned".to_string())?;
-    import_rules_into_runtime(&mut runtime, slave_id, rules)
+    let (summaries, enabled_rules) = {
+        let mut runtime = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime lock poisoned".to_string())?;
+        let summaries = import_rules_into_runtime(&mut runtime, slave_id, rules)?;
+        let enabled_rules = enabled_rules_for_slave(&runtime, slave_id)?;
+        (summaries, enabled_rules)
+    };
+    sync_running_slave_rules(&state.running_slaves, slave_id, enabled_rules)?;
+    Ok(summaries)
 }
 
 #[tauri::command]
@@ -1217,6 +1292,7 @@ fn start_slave_inner(state: &AppState, id: String) -> Result<SlaveControlResult,
         .filter(|rule| rule.enabled)
         .cloned()
         .collect::<Vec<_>>();
+    let live_rules = running_rule_set(enabled_rules.clone());
 
     type SpawnTransport =
         Box<dyn FnOnce(Arc<AtomicBool>) -> Result<thread::JoinHandle<()>, String>>;
@@ -1240,7 +1316,7 @@ fn start_slave_inner(state: &AppState, id: String) -> Result<SlaveControlResult,
             let traffic_events = Arc::clone(&state.traffic_events);
             let traffic_log = Arc::clone(&state.traffic_log);
             let store = Arc::clone(&slave.store);
-            let behavior_hooks = rtu_behavior_hooks(enabled_rules.clone());
+            let behavior_hooks = rtu_behavior_hooks(Arc::clone(&live_rules));
             let display_name = slave.config.name.clone();
             let slave_name = slave.config.name.clone();
             let traffic_callback: SerialTrafficCallback = Arc::new(move |event| {
@@ -1286,7 +1362,7 @@ fn start_slave_inner(state: &AppState, id: String) -> Result<SlaveControlResult,
                 .map_err(|error| format!("failed to bind {endpoint}: {error}"))?;
             let store = Arc::clone(&slave.store);
             let display_name = slave.config.name.clone();
-            let behavior_hooks = tcp_behavior_hooks(enabled_rules.clone());
+            let behavior_hooks = tcp_behavior_hooks(Arc::clone(&live_rules));
             let traffic_events = Arc::clone(&state.traffic_events);
             let traffic_log = Arc::clone(&state.traffic_log);
             let slave_name = slave.config.name.clone();
@@ -1342,7 +1418,7 @@ fn start_slave_inner(state: &AppState, id: String) -> Result<SlaveControlResult,
 
     let stop_for_scheduler = Arc::clone(&stop);
     let handle = spawn_transport(Arc::clone(&stop))?;
-    let mut running_slave = crate::state::RunningSlave::new(stop, handle);
+    let mut running_slave = crate::state::RunningSlave::with_rules(stop, handle, live_rules);
     let scheduler =
         match spawn_interval_scheduler(Arc::clone(&state.runtime), slave_id, stop_for_scheduler) {
             Ok(scheduler) => scheduler,
@@ -1575,11 +1651,12 @@ mod tests {
         apply_interval_rules_for_slave, apply_read_data_rules, apply_slave_start_rules_to_store,
         apply_write_data_rules, export_rules_to_path, import_rules_from_path,
         import_rules_into_runtime, initial_values_from_store, insert_running_slave_or_stop,
-        load_runtime_project, read_area_values, read_holding_register_values, save_runtime_project,
-        snapshot_rules_from_runtime, start_slave_inner, summarize_rule, summarize_slaves,
-        upsert_rule_in_runtime,
+        load_runtime_project, read_area_values, read_holding_register_values, running_rule_set,
+        save_runtime_project, snapshot_rules_from_runtime, start_slave_inner, summarize_rule,
+        summarize_slaves, tcp_behavior_hooks, upsert_rule_in_runtime,
     };
     use crate::state::AppState;
+    use modbus_core::registers::RegisterStore;
     use modbus_core::types::DataArea;
     use simulation_engine::rule_engine::RuleRequestContext;
     use simulation_engine::rules::{
@@ -1591,7 +1668,7 @@ mod tests {
         fs,
         path::PathBuf,
         sync::{
-            Arc, Mutex,
+            Arc, Mutex, RwLock,
             atomic::{AtomicBool, Ordering},
         },
         thread,
@@ -1938,6 +2015,47 @@ mod tests {
     }
 
     #[test]
+    fn tcp_behavior_hooks_read_updated_running_rules() {
+        let running_rules = running_rule_set(Vec::new());
+        let hooks = tcp_behavior_hooks(Arc::clone(&running_rules));
+        let request = super::TcpRequestContext {
+            unit_id: 1,
+            function_code: 0x03,
+            pdu: vec![0x03, 0x00, 0x00, 0x00, 0x01],
+            area: Some(DataArea::HoldingRegisters),
+            start: Some(0),
+            quantity: Some(1),
+        };
+        let mut store = RegisterStore::new_full_range();
+        let hook = hooks.request.as_ref().unwrap();
+
+        hook(&request, &mut store);
+        assert_eq!(store.read_register(DataArea::HoldingRegisters, 0), Some(0));
+
+        let mut rule = SimulationRule {
+            name: "set before read".into(),
+            trigger: RuleTrigger::OnRead,
+            action: RuleAction::Fixed { value: 77 },
+            matcher: RequestMatcher {
+                function_code: Some(0x03),
+                area: Some(DataArea::HoldingRegisters),
+                start: Some(0),
+                quantity: Some(1),
+                ..RequestMatcher::default()
+            },
+            ..sample_increment_rule()
+        };
+        rule.kind = RuleKind::Value {
+            target: AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+        };
+        *running_rules.write().unwrap() = vec![rule];
+
+        hook(&request, &mut store);
+
+        assert_eq!(store.read_register(DataArea::HoldingRegisters, 0), Some(77));
+    }
+
+    #[test]
     fn read_mapping_rule_runs_before_transport_read_response() {
         let mut store = modbus_core::registers::RegisterStore::new_full_range();
         store.set_register(DataArea::HoldingRegisters, 10, 123);
@@ -2159,6 +2277,34 @@ mod tests {
     }
 
     #[test]
+    fn import_reports_all_validation_errors_before_mutating_runtime() {
+        let mut runtime = SimulationRuntime::new();
+        let id = runtime.add_slave(simulation_engine::model::SlaveConfig::tcp("TCP", 1, 1502));
+        let existing = sample_increment_rule();
+        upsert_rule_in_runtime(&mut runtime, id, existing.clone()).unwrap();
+        let negative_increment = SimulationRule {
+            name: "Bad increment".into(),
+            action: RuleAction::Increment { step: -1 },
+            ..sample_increment_rule()
+        };
+        let invalid_random = SimulationRule {
+            name: "Bad random".into(),
+            action: RuleAction::RandomInteger { min: 10, max: 1 },
+            ..sample_increment_rule()
+        };
+
+        let err =
+            import_rules_into_runtime(&mut runtime, id, vec![negative_increment, invalid_random])
+                .unwrap_err();
+
+        assert!(err.contains("Bad increment"));
+        assert!(err.contains("increment and decrement steps must be non-negative"));
+        assert!(err.contains("Bad random"));
+        assert!(err.contains("random integer min must be less than or equal to max"));
+        assert_eq!(runtime.slaves()[0].config.rules, vec![existing]);
+    }
+
+    #[test]
     fn insert_running_slave_stops_new_resources_when_slave_already_running() {
         let slave_id = Uuid::new_v4();
         let running = Mutex::new(HashMap::new());
@@ -2167,12 +2313,17 @@ mod tests {
             spawn_stop_observer(Arc::clone(&existing_stop), Arc::new(AtomicBool::new(false)));
         running.lock().unwrap().insert(
             slave_id,
-            crate::state::RunningSlave::new(existing_stop, existing_handle),
+            crate::state::RunningSlave::with_rules(
+                existing_stop,
+                existing_handle,
+                empty_running_rules(),
+            ),
         );
         let new_stop = Arc::new(AtomicBool::new(false));
         let new_joined = Arc::new(AtomicBool::new(false));
         let new_handle = spawn_stop_observer(Arc::clone(&new_stop), Arc::clone(&new_joined));
-        let new_running = crate::state::RunningSlave::new(new_stop, new_handle);
+        let new_running =
+            crate::state::RunningSlave::with_rules(new_stop, new_handle, empty_running_rules());
 
         let inserted = insert_running_slave_or_stop(&running, slave_id, new_running).unwrap();
 
@@ -2192,6 +2343,10 @@ mod tests {
             }
             joined.store(true, Ordering::Relaxed);
         })
+    }
+
+    fn empty_running_rules() -> crate::state::RunningRuleSet {
+        Arc::new(RwLock::new(Vec::new()))
     }
 
     fn occupied_tcp_port() -> (std::net::TcpListener, u16) {

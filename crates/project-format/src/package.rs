@@ -146,7 +146,7 @@ mod tests {
         assert!(message.contains("Slave A"));
         assert!(message.contains("rule 0"));
         assert!(message.contains("Bad mirror"));
-        assert!(message.contains("source and target quantities must match for copy mapping"));
+        assert!(message.contains("source and target quantities must match for mapping rules"));
     }
 
     #[test]
@@ -177,7 +177,7 @@ mod tests {
         assert!(message.contains("Slave A"));
         assert!(message.contains("rule 0"));
         assert!(message.contains("Bad mirror"));
-        assert!(message.contains("source and target quantities must match for copy mapping"));
+        assert!(message.contains("source and target quantities must match for mapping rules"));
     }
 
     #[test]

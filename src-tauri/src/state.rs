@@ -1,4 +1,5 @@
 use simulation_engine::events::TrafficEvent;
+use simulation_engine::rules::SimulationRule;
 use simulation_engine::runtime::SimulationRuntime;
 use std::{
     collections::HashMap,
@@ -7,28 +8,45 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
 };
 use uuid::Uuid;
 
+pub type RunningRuleSet = Arc<RwLock<Vec<SimulationRule>>>;
+
 pub struct RunningSlave {
     stop: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
+    rules: RunningRuleSet,
 }
 
 impl RunningSlave {
-    pub fn new(stop: Arc<AtomicBool>, handle: JoinHandle<()>) -> Self {
+    pub fn with_rules(
+        stop: Arc<AtomicBool>,
+        handle: JoinHandle<()>,
+        rules: RunningRuleSet,
+    ) -> Self {
         Self {
             stop,
             handles: vec![handle],
+            rules,
         }
     }
 
     pub fn add_handle(&mut self, handle: JoinHandle<()>) {
         self.handles.push(handle);
+    }
+
+    pub fn update_rules(&self, rules: Vec<SimulationRule>) -> Result<(), String> {
+        let mut running_rules = self
+            .rules
+            .write()
+            .map_err(|_| "running rule lock poisoned".to_string())?;
+        *running_rules = rules;
+        Ok(())
     }
 
     pub fn stop(mut self) {

@@ -139,14 +139,18 @@ pub enum FaultEffect {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RuleValidationError {
-    #[error("source and target quantities must match for copy mapping")]
-    CopyMappingQuantityMismatch,
+    #[error("source and target quantities must match for mapping rules")]
+    MappingQuantityMismatch,
     #[error("random integer min must be less than or equal to max")]
     InvalidRandomRange,
     #[error("increment and decrement steps must be non-negative")]
     NegativeStep,
     #[error("address range exceeds data area bounds")]
     AddressRangeOutOfBounds,
+    #[error("fault rules must use fault actions")]
+    FaultRuleRequiresFaultAction,
+    #[error("fault actions can only be used by fault rules")]
+    FaultActionRequiresFaultRule,
     #[error("fault rules cannot use interval triggers")]
     IntervalFaultUnsupported,
     #[error("fault rules cannot use slave start triggers")]
@@ -163,10 +167,19 @@ pub fn validate_rule(rule: &SimulationRule) -> Result<(), RuleValidationError> {
         RuleKind::Fault => {}
     }
 
-    if let (RuleKind::Mapping { source, target }, RuleAction::Copy) = (&rule.kind, &rule.action)
+    if let (RuleKind::Mapping { source, target }, _) = (&rule.kind, &rule.action)
         && source.quantity != target.quantity
     {
-        return Err(RuleValidationError::CopyMappingQuantityMismatch);
+        return Err(RuleValidationError::MappingQuantityMismatch);
+    }
+
+    match (&rule.kind, &rule.action) {
+        (RuleKind::Fault, RuleAction::Fault { .. }) => {}
+        (RuleKind::Fault, _) => return Err(RuleValidationError::FaultRuleRequiresFaultAction),
+        (_, RuleAction::Fault { .. }) => {
+            return Err(RuleValidationError::FaultActionRequiresFaultRule);
+        }
+        _ => {}
     }
 
     match rule.action {
@@ -286,12 +299,49 @@ mod tests {
             "Mirror HR to IR",
             AreaRange::new(DataArea::HoldingRegisters, 10, 2),
             AreaRange::new(DataArea::InputRegisters, 20, 1),
-            RuleAction::Copy,
+            RuleAction::ScaleOffset {
+                scale: 1.0,
+                offset: 0.0,
+            },
         );
 
         assert_eq!(
             validate_rule(&rule).unwrap_err().to_string(),
-            "source and target quantities must match for copy mapping"
+            "source and target quantities must match for mapping rules"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_rule_kind_action_pairings() {
+        let fault_kind_with_data_action = SimulationRule {
+            kind: RuleKind::Fault,
+            trigger: RuleTrigger::OnRequest,
+            action: RuleAction::Fixed { value: 1 },
+            ..value_rule(
+                RuleTrigger::OnRequest,
+                AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+                RuleAction::Fixed { value: 1 },
+            )
+        };
+        let value_kind_with_fault_action = value_rule(
+            RuleTrigger::OnRequest,
+            AreaRange::new(DataArea::HoldingRegisters, 0, 1),
+            RuleAction::Fault {
+                effect: FaultEffect::NoResponse,
+            },
+        );
+
+        assert_eq!(
+            validate_rule(&fault_kind_with_data_action)
+                .unwrap_err()
+                .to_string(),
+            "fault rules must use fault actions"
+        );
+        assert_eq!(
+            validate_rule(&value_kind_with_fault_action)
+                .unwrap_err()
+                .to_string(),
+            "fault actions can only be used by fault rules"
         );
     }
 
