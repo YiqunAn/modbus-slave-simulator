@@ -6,6 +6,7 @@ target/
 src-tauri/target/
 src-tauri/gen/
 marketing/
+docs/superpowers/
 *.log
 *.tmp
 .env
