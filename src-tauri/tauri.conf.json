@@ -18,7 +18,7 @@
         "minWidth": 1024,
         "minHeight": 700,
         "backgroundColor": "#f8fafc",
-        "visible": false
+        "visible": true
       }
     ]
   }
