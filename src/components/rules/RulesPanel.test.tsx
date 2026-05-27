@@ -164,9 +164,9 @@ describe("RuleEditor", () => {
     expect(markup).not.toContain('<option value="onSlaveStart">');
     expect(markup).not.toContain('<option value="intervalMs">');
     expect(markup).toContain('<option value="onRequest"');
-    expect(markup).toContain(">On request</option>");
-    expect(markup).toContain('<option value="onRead">When read</option>');
-    expect(markup).toContain('<option value="onWrite">When written</option>');
+    expect(markup).toContain(">Any request</option>");
+    expect(markup).toContain('<option value="onRead">Read request</option>');
+    expect(markup).toContain('<option value="onWrite">Write request</option>');
   });
 });
 

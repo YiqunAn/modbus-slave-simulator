@@ -193,9 +193,9 @@ export const messages = {
       triggerLabels: {
         onSlaveStart: "On start",
         intervalMs: "Every N ms",
-        onRead: "When read",
-        onWrite: "When written",
-        onRequest: "On request",
+        onRead: "Read request",
+        onWrite: "Write request",
+        onRequest: "Any request",
       },
       actionLabels: {
         fixed: "Fixed",
@@ -433,9 +433,9 @@ export const messages = {
       triggerLabels: {
         onSlaveStart: "启动时",
         intervalMs: "每 N ms",
-        onRead: "读取时",
-        onWrite: "写入时",
-        onRequest: "请求时",
+        onRead: "读请求",
+        onWrite: "写请求",
+        onRequest: "任意请求",
       },
       actionLabels: {
         fixed: "固定",

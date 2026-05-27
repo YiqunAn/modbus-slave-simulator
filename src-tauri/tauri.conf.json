@@ -16,7 +16,9 @@
         "width": 1280,
         "height": 820,
         "minWidth": 1024,
-        "minHeight": 700
+        "minHeight": 700,
+        "backgroundColor": "#f8fafc",
+        "visible": false
       }
     ]
   }
